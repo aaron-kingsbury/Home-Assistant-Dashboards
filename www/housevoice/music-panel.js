@@ -76,9 +76,6 @@
       this._kidsSection = "favorites";
       this._kidsBrowseType = "playlist";
       this._kidsRootItems = [];
-      this._searchTimer = null;
-      this._viewportHeight = 0;
-      this._viewportHandler = () => this._syncViewport();
     }
 
     setConfig(config) {
@@ -118,17 +115,11 @@
           this._updateProgress();
         }, 1000);
       }
-      window.visualViewport?.addEventListener("resize", this._viewportHandler);
-      window.visualViewport?.addEventListener("scroll", this._viewportHandler);
-      this._syncViewport();
     }
 
     disconnectedCallback() {
       if (this._interval) window.clearInterval(this._interval);
       this._interval = null;
-      window.clearTimeout(this._searchTimer);
-      window.visualViewport?.removeEventListener("resize", this._viewportHandler);
-      window.visualViewport?.removeEventListener("scroll", this._viewportHandler);
     }
 
     getCardSize() {
@@ -209,7 +200,6 @@
               <nav class="kids-music-tabs" aria-label="Music sections">
                 <button class="kids-music-tab active" data-action="kids-section" data-section="favorites">Favorites</button>
                 <button class="kids-music-tab" data-action="kids-section" data-section="browse">Browse</button>
-                <button class="kids-music-tab" data-action="kids-section" data-section="search">Search</button>
               </nav>
               <div class="kids-context-bar">
                 <button id="kids-back" class="kids-context-button" data-action="browse-back" aria-label="Back" hidden><ha-icon icon="mdi:arrow-left"></ha-icon></button>
@@ -219,11 +209,6 @@
                   <button class="kids-category" data-action="kids-category" data-media-type="album">Albums</button>
                   <button class="kids-category" data-action="kids-category" data-media-type="artist">Artists</button>
                 </div>
-                <form id="kids-search-form" class="kids-search-form" hidden>
-                  <ha-icon icon="mdi:magnify"></ha-icon>
-                  <input id="kids-search" type="search" inputmode="search" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Search saved music" aria-label="Search saved Music Assistant library" />
-                  <button class="kids-clear-search" type="button" data-action="clear-search" aria-label="Clear search">Clear</button>
-                </form>
               </div>
               <div id="browser-status" class="browser-status">Loading…</div>
               <div id="browser-grid" class="browser-grid favorites-layout"></div>
@@ -308,23 +293,6 @@
       });
       volume.addEventListener("change", () => this._setVolume(Number(volume.value)));
 
-      const search = root.getElementById("kids-search");
-      if (search) {
-        search.addEventListener("input", () => {
-          window.clearTimeout(this._searchTimer);
-          this._searchTimer = window.setTimeout(() => this._runKidsSearch(search.value), 350);
-        });
-        search.addEventListener("focus", () => {
-          this._syncViewport();
-          window.setTimeout(() => search.scrollIntoView({ block: "start", behavior: "smooth" }), 120);
-        });
-        search.addEventListener("blur", () => window.setTimeout(() => this._syncViewport(), 120));
-        root.getElementById("kids-search-form")?.addEventListener("submit", (event) => {
-          event.preventDefault();
-          window.clearTimeout(this._searchTimer);
-          this._runKidsSearch(search.value);
-        });
-      }
     }
 
     _activate(target) {
@@ -346,7 +314,6 @@
       else if (action === "play-item") this._playBrowseItem(Number(target.dataset.index));
       else if (action === "kids-section") this._showKidsSection(target.dataset.section);
       else if (action === "kids-category") this._showKidsCategory(target.dataset.mediaType);
-      else if (action === "clear-search") this._clearKidsSearch();
     }
 
     _queueUpdate() {
@@ -531,29 +498,14 @@
       this._callMedia("repeat_set", { repeat });
     }
 
-    _syncViewport() {
-      if (!this._rendered || !this._config.kids_mode) return;
-      const viewport = window.visualViewport;
-      const height = Math.round(viewport?.height || window.innerHeight);
-      const offsetTop = Math.round(viewport?.offsetTop || 0);
-      this._viewportHeight = Math.max(this._viewportHeight, height);
-      const app = this.shadowRoot.getElementById("app");
-      if (!app) return;
-      app.style.setProperty("--visible-height", `${height}px`);
-      app.style.setProperty("--visible-top", `${offsetTop}px`);
-      app.classList.toggle("keyboard-open", height < this._viewportHeight - 72);
-    }
-
-    _setKidsContext(title, { categories = false, search = false, back = false } = {}) {
+    _setKidsContext(title, { categories = false, back = false } = {}) {
       this.shadowRoot.getElementById("kids-context-title").textContent = title;
-      this.shadowRoot.getElementById("kids-context-title").hidden = search;
       this.shadowRoot.getElementById("kids-categories").hidden = !categories;
-      this.shadowRoot.getElementById("kids-search-form").hidden = !search;
       this.shadowRoot.getElementById("kids-back").hidden = !back;
     }
 
     async _showKidsSection(section) {
-      if (!["favorites", "browse", "search"].includes(section)) return;
+      if (!["favorites", "browse"].includes(section)) return;
       this._kidsSection = section;
       this._browseStack = [];
       this.shadowRoot.querySelectorAll(".kids-music-tab").forEach((button) => {
@@ -566,16 +518,9 @@
       if (section === "favorites") {
         this._setKidsContext("Favorites");
         await this._loadKidsLibrary("playlist", true);
-      } else if (section === "browse") {
+      } else {
         this._setKidsContext("Browse saved music", { categories: true });
         await this._showKidsCategory(this._kidsBrowseType);
-      } else {
-        this._setKidsContext("Search", { search: true });
-        this._browseCurrent = null;
-        this._browseItems = [];
-        this._setBrowseStatus("Type a title, artist, album, or playlist.");
-        const search = this.shadowRoot.getElementById("kids-search");
-        if (search?.value.trim()) await this._runKidsSearch(search.value);
       }
     }
 
@@ -639,54 +584,6 @@
         can_play: Boolean(item?.uri || item?.media_content_id),
         icon: this._mediaIcon(mediaClass),
       };
-    }
-
-    async _runKidsSearch(value) {
-      if (this._kidsSection !== "search") return;
-      const query = String(value || "").trim();
-      if (!query) {
-        this._browseItems = [];
-        this._setBrowseStatus("Type a title, artist, album, or playlist.");
-        return;
-      }
-      this._setBrowseStatus("Searching saved music…");
-      try {
-        const result = await this._hass.callService("music_assistant", "search", {
-          config_entry_id: this._config.music_assistant_config_entry,
-          name: query,
-          media_type: ["track", "playlist", "album", "artist"],
-          limit: 8,
-          library_only: true,
-        }, undefined, false, true);
-        const response = result?.response || {};
-        const groups = [
-          ["tracks", "Track"],
-          ["playlists", "Playlist"],
-          ["albums", "Album"],
-          ["artists", "Artist"],
-        ];
-        this._browseItems = groups.flatMap(([key, label]) => (
-          Array.isArray(response[key])
-            ? response[key].map((item) => this._normalizeLibraryItem(item, label))
-            : []
-        )).filter((item) => item.media_content_id.startsWith("library://"));
-        this._browseCurrent = { title: `Results for ${query}`, media_content_id: "kids-search" };
-        this._browseStack = [];
-        this._renderBrowse();
-      } catch (error) {
-        console.error("HOUSEVOICE kids search failed", error);
-        this._browseItems = [];
-        this._setBrowseStatus("Search is unavailable. Try again.", true);
-      }
-    }
-
-    _clearKidsSearch() {
-      window.clearTimeout(this._searchTimer);
-      const search = this.shadowRoot.getElementById("kids-search");
-      search.value = "";
-      search.focus();
-      this._browseItems = [];
-      this._setBrowseStatus("Type a title, artist, album, or playlist.");
     }
 
     async _openCategory(category) {
@@ -797,7 +694,7 @@
       const grid = this.shadowRoot.getElementById("browser-grid");
       grid.replaceChildren();
       if (!this._browseItems.length) {
-        this._setBrowseStatus(this._kidsSection === "search" ? "No saved music matched that search." : "Nothing is available in this section.", true);
+        this._setBrowseStatus("Nothing is available in this section.", true);
         return;
       }
       this._setBrowseStatus("");
@@ -827,12 +724,6 @@
         name.className = "media-name";
         name.textContent = item.title || "Untitled";
         copy.append(name);
-        if (this._kidsSection === "search" && item.subtitle) {
-          const subtitle = document.createElement("div");
-          subtitle.className = "media-subtitle";
-          subtitle.textContent = item.subtitle;
-          copy.append(subtitle);
-        }
         card.append(artwork, copy);
 
         if (item.can_expand) {
@@ -915,8 +806,7 @@
         this._browseCurrent = previous.current;
         this._browseItems = previous.items;
         if (previous.section === "favorites") this._setKidsContext("Favorites");
-        else if (previous.section === "browse") this._setKidsContext("Browse saved music", { categories: true });
-        else this._setKidsContext("Search", { search: true });
+        else this._setKidsContext("Browse saved music", { categories: true });
         this._renderBrowse();
         return;
       }
@@ -1042,7 +932,7 @@
         .toast { position: absolute; z-index: 50; left: 50%; bottom: 27px; transform: translateX(-50%); max-width: 70vw; padding: 12px 22px; border: 1px solid rgba(244,195,95,.72); border-radius: 18px; color: #fff; background: rgba(3,20,33,.96); box-shadow: 0 8px 24px rgba(0,0,0,.36); font-family: Inter, sans-serif; font-size: 15px; text-align: center; }
         .toast[hidden] { display: none; }
         .toast.error { border-color: #ff716c; }
-        .kids-mode { --kids-blue: #42b9ff; --gold: #58c7ff; --gold-bright: #d9f3ff; --line: rgba(72, 151, 211, .46); top: var(--visible-top, 0); bottom: auto; height: var(--visible-height, 100dvh); font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: radial-gradient(circle at 50% 42%, rgba(7, 30, 78, .76) 0%, rgba(1, 7, 23, .98) 52%, #00030d 100%); }
+        .kids-mode { --kids-blue: #42b9ff; --gold: #58c7ff; --gold-bright: #d9f3ff; --line: rgba(72, 151, 211, .46); font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: radial-gradient(circle at 50% 42%, rgba(7, 30, 78, .76) 0%, rgba(1, 7, 23, .98) 52%, #00030d 100%); }
         .kids-mode .scene-shade { background: radial-gradient(circle at 50% 42%, rgba(16, 67, 135, .16), transparent 46%), linear-gradient(180deg, rgba(0, 8, 25, .04), rgba(0, 3, 13, .28)); }
         .kids-mode .glass-panel { border-color: rgba(68, 154, 222, .48); border-radius: 15px; background: linear-gradient(145deg, rgba(5, 19, 45, .96), rgba(1, 8, 25, .96)); box-shadow: 0 0 16px rgba(31, 137, 232, .12), inset 0 1px 0 rgba(255,255,255,.055); backdrop-filter: none; }
         .kids-mode .top-header { left: 16px; right: 16px; top: 0; height: 50px; grid-template-columns: 1fr auto 172px; }
@@ -1091,22 +981,17 @@
         .kids-mode .volume-label { display: none; }
         .kids-mode .volume-panel strong { font-size: 18px; }
         .kids-mode .browser-overlay { left: 312px; right: 12px; top: 52px; bottom: 78px; border-radius: 15px; overflow: hidden; background: linear-gradient(145deg, rgba(5,19,45,.98), rgba(1,8,25,.98)); }
-        .kids-music-tabs { height: 37px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; padding: 4px; border-bottom: 1px solid rgba(73,157,220,.28); }
+        .kids-music-tabs { height: 37px; display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; padding: 4px; border-bottom: 1px solid rgba(73,157,220,.28); }
         .kids-music-tab { min-width: 0; border: 1px solid rgba(64,139,202,.48); border-radius: 9px; color: #dff5ff; background: rgba(4,20,45,.82); font-size: 12px; font-weight: 600; }
         .kids-music-tab.active { border-color: #69d1ff; color: #031122; background: #73d4ff; box-shadow: 0 0 8px rgba(65,187,247,.36); }
         .kids-context-bar { position: absolute; left: 0; right: 0; top: 37px; height: 43px; display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-bottom: 1px solid rgba(73,157,220,.22); }
         .kids-context-title { flex: 1; min-width: 0; overflow: hidden; color: #dff5ff; font-size: 14px; font-weight: 600; white-space: nowrap; text-overflow: ellipsis; }
         .kids-context-button { flex: 0 0 34px; width: 34px; height: 32px; display: grid; place-items: center; border: 1px solid rgba(92,185,242,.55); border-radius: 9px; color: #dff5ff; background: rgba(9,35,67,.9); }
-        .kids-context-button[hidden], .kids-categories[hidden], .kids-search-form[hidden] { display: none; }
+        .kids-context-button[hidden], .kids-categories[hidden] { display: none; }
         .kids-context-button ha-icon { --mdc-icon-size: 22px; }
         .kids-categories { width: 100%; display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
         .kids-category { min-width: 0; height: 31px; border: 1px solid rgba(67,145,205,.46); border-radius: 8px; color: #dff5ff; background: rgba(3,17,39,.9); font-size: 11px; }
         .kids-category.active { border-color: #55c8ff; color: #07172a; background: #a1e2ff; }
-        .kids-search-form { width: 100%; height: 33px; display: grid; grid-template-columns: 26px minmax(0, 1fr) 43px; align-items: center; overflow: hidden; border: 1px solid rgba(84,181,239,.66); border-radius: 9px; background: rgba(0,8,24,.92); }
-        .kids-search-form ha-icon { justify-self: center; color: #70d0ff; --mdc-icon-size: 20px; }
-        .kids-search-form input { min-width: 0; height: 31px; padding: 0 3px; border: 0; outline: 0; color: #fff; background: transparent; font-size: 13px; }
-        .kids-search-form input::placeholder { color: rgba(220,242,255,.64); }
-        .kids-clear-search { align-self: stretch; border: 0; border-left: 1px solid rgba(84,181,239,.38); color: #bfeaff; background: rgba(18,52,85,.8); font-size: 10px; }
         .kids-mode .browser-status { inset: 80px 0 0; padding: 16px; font-size: 13px; }
         .kids-mode .browser-grid { inset: 80px 0 0; display: grid; grid-template-columns: 1fr; grid-auto-rows: 58px; gap: 6px; padding: 7px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; -webkit-overflow-scrolling: touch; }
         .kids-mode .browser-grid.favorites-layout { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); overflow: hidden; }
@@ -1115,7 +1000,6 @@
         .kids-mode .media-artwork > ha-icon { top: 50%; --mdc-icon-size: 28px; }
         .kids-mode .media-copy { min-width: 0; }
         .kids-mode .media-name { position: static; min-height: 0; display: block; padding: 0; overflow: hidden; font-size: 12px; line-height: 1.15; white-space: nowrap; text-overflow: ellipsis; text-shadow: none; background: none; }
-        .kids-mode .media-subtitle { margin-top: 3px; color: #78cef8; font-size: 9px; font-weight: 600; text-transform: uppercase; }
         .kids-mode .item-open, .kids-mode .item-play { position: static; width: auto; height: 34px; padding: 0 8px; border-radius: 9px; font-size: 10px; font-weight: 700; }
         .kids-mode .item-open { color: #dff5ff; background: rgba(14,57,94,.92); }
         .kids-mode .item-play { display: flex; align-items: center; gap: 2px; border-color: rgba(255,255,255,.55); color: #031122; background: #73d4ff; }
@@ -1127,27 +1011,6 @@
         .kids-mode .browser-grid.favorites-layout .media-name { font-size: 11px; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
         .kids-mode .browser-grid.favorites-layout .item-open { display: none; }
         .kids-mode .browser-grid.favorites-layout .item-play { position: absolute; z-index: 6; right: 6px; bottom: 6px; width: 43px; height: 34px; padding: 0 5px; }
-        .kids-mode.keyboard-open .top-header, .kids-mode.keyboard-open .player-panel, .kids-mode.keyboard-open .volume-panel { display: none; }
-        .kids-mode.keyboard-open .browser-overlay { left: 12px; top: 3px; bottom: 46px; }
-        .kids-mode.keyboard-open .kids-music-tabs { height: 28px; padding: 3px; }
-        .kids-mode.keyboard-open .kids-music-tab { border-radius: 7px; font-size: 10px; }
-        .kids-mode.keyboard-open .kids-context-bar { top: 28px; height: 34px; padding: 2px 6px; }
-        .kids-mode.keyboard-open .kids-search-form { height: 29px; grid-template-columns: 25px minmax(0, 1fr) 40px; }
-        .kids-mode.keyboard-open .kids-search-form input { height: 27px; font-size: 12px; }
-        .kids-mode.keyboard-open .kids-clear-search { font-size: 9px; }
-        .kids-mode.keyboard-open .browser-status { inset: 62px 0 0; padding: 4px; font-size: 10px; }
-        .kids-mode.keyboard-open .browser-grid { inset: 62px 0 0; grid-auto-rows: 33px; gap: 3px; padding: 3px; }
-        .kids-mode.keyboard-open .media-item { grid-template-columns: 30px minmax(0, 1fr) auto auto; gap: 3px; padding: 2px 3px; border-radius: 7px; }
-        .kids-mode.keyboard-open .media-artwork { width: 28px; height: 28px; border-radius: 5px; }
-        .kids-mode.keyboard-open .media-artwork > ha-icon { --mdc-icon-size: 18px; }
-        .kids-mode.keyboard-open .media-name { font-size: 10px; }
-        .kids-mode.keyboard-open .media-subtitle { display: none; }
-        .kids-mode.keyboard-open .item-open, .kids-mode.keyboard-open .item-play { height: 25px; padding: 0 5px; border-radius: 6px; font-size: 8px; }
-        .kids-mode.keyboard-open .item-play ha-icon { --mdc-icon-size: 13px; }
-        .kids-mode.keyboard-open .side-nav { height: 38px; bottom: 3px; gap: 6px; }
-        .kids-mode.keyboard-open .nav-button { grid-template-columns: 25px minmax(0, 1fr); padding: 0 6px; border-radius: 9px; }
-        .kids-mode.keyboard-open .nav-button ha-icon { --mdc-icon-size: 20px; }
-        .kids-mode.keyboard-open .nav-button span { font-size: 11px; }
         .kids-mode .toast { bottom: 82px; max-width: 60vw; padding: 9px 16px; border-color: #57c8ff; border-radius: 14px; font-size: 13px; }
         @media (max-width: 820px), (max-height: 530px) {
           .top-header { grid-template-columns: 132px 1fr 215px; height: 64px; }
