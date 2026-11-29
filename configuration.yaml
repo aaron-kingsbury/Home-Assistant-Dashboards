@@ -262,3 +262,31 @@ timer:
     name: "HouseVoice Kids Timer"
     duration: "00:01:00"
     restore: true
+
+rest:
+  - resource: "https://192.168.50.10:8444/status.json"
+    verify_ssl: false
+    scan_interval: 300
+    timeout: 10
+    sensor:
+      - name: "HouseVoice Pi Backup"
+        unique_id: "housevoice_pi_backup"
+        value_template: >-
+          {{ value_json.last_snapshot if value_json.last_snapshot else 'never' }}
+        json_attributes:
+          - snapshot_count
+          - repository_bytes
+          - max_repository_bytes
+          - available_bytes
+          - minimum_free_bytes
+          - backup_allowed
+          - integrity_status
+          - integrity_time
+          - updated_at
+    binary_sensor:
+      - name: "HouseVoice Pi Backup Problem"
+        unique_id: "housevoice_pi_backup_problem"
+        device_class: problem
+        value_template: >-
+          {{ not value_json.backup_allowed
+             or value_json.integrity_status in ['failed', 'failed-full'] }}

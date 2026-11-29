@@ -1566,3 +1566,49 @@
   max: 20
   trace:
     stored_traces: 0
+
+- id: housevoice_pi_backup_alert
+  alias: HouseVoice Pi Backup Alert
+  description: Creates a persistent notification when the Pi backup is unavailable,
+    blocked, stale, or fails integrity verification; dismisses it after recovery.
+  triggers:
+  - minutes: /15
+    trigger: time_pattern
+  - entity_id:
+    - sensor.housevoice_pi_backup
+    - binary_sensor.housevoice_pi_backup_problem
+    trigger: state
+  conditions: []
+  actions:
+  - variables:
+      backup_problem: '{{ is_state(''binary_sensor.housevoice_pi_backup_problem'',
+        ''on'') }}'
+      backup_stale: '{% set snapshot = as_timestamp(states(''sensor.housevoice_pi_backup''),
+        none) %} {{ snapshot is none or (as_timestamp(now()) - snapshot) > 129600
+        }}'
+      backup_state: '{{ states(''sensor.housevoice_pi_backup'') }}'
+  - choose:
+    - conditions:
+      - condition: template
+        value_template: '{{ backup_problem or backup_stale or backup_state in [''unknown'',
+          ''unavailable'', ''never''] }}'
+      sequence:
+      - action: persistent_notification.create
+        data:
+          message: 'Latest snapshot: {{ backup_state }}
+
+            Backup allowed: {{ state_attr(''sensor.housevoice_pi_backup'', ''backup_allowed'')
+            }}
+
+            Integrity: {{ state_attr(''sensor.housevoice_pi_backup'', ''integrity_status'')
+            }}
+
+            Receiver updated: {{ state_attr(''sensor.housevoice_pi_backup'', ''updated_at'')
+            }}'
+          notification_id: housevoice_pi_backup_problem
+          title: HouseVoice Pi backup needs attention
+    default:
+    - action: persistent_notification.dismiss
+      data:
+        notification_id: housevoice_pi_backup_problem
+  mode: single
