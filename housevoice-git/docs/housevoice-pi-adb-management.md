@@ -86,6 +86,8 @@ Recovery state is independent and persisted per display:
 - Ten-minute restart cooldown per display.
 - Two-minute global spacing between display restarts to prevent cascades.
 - Validated Android Wi-Fi is required immediately before recovery.
+- The Pi must also reach Home Assistant's API endpoint; an unavailable server
+  resets the failure counter and defers recovery.
 - Only the affected VACA process is restarted. App data, refresh credentials,
   pairing, Home Assistant configuration, and healthy displays are untouched.
 
@@ -181,11 +183,15 @@ connected WebSockets. Credential-free fixtures then simulated Cora-only and
 Graham-only external-auth failures: each display kept its own counter and
 reached only a dry-run `would_restart`. A Walkie-busy fixture produced
 `defer_busy`. No child display process or physical device was restarted.
+Deterministic simulated transports also verified independent boot grace,
+per-display cooldown, and Home Assistant-unavailable deferral.
 
 The encrypted automated Pi backup includes all of `${HOME}`. Neither
 `~/.local/libexec/housevoice-adb-recovery` nor
 `~/.local/libexec/housevoice-cdp-health` matches an exclusion. The enabled
-`housevoice-backup.timer` therefore covers both live files.
+`housevoice-backup.timer` therefore covers both live files. Incremental snapshot
+`00867795` was completed successfully on 2026-11-30 and directly verified to
+contain both paths.
 
 Evidence log:
 `/data/v2/cache/opencode/housevoice-pi-final-acceptance-20261128.jsonl`.

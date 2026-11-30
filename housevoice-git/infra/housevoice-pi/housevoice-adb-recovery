@@ -4,6 +4,7 @@ umask 077
 
 ADB="${HOUSEVOICE_ADB:-$HOME/.local/bin/housevoice-adb}"
 HEALTH="${HOUSEVOICE_HEALTH:-$HOME/.local/libexec/housevoice-cdp-health}"
+HOME_ASSISTANT_URL="${HOUSEVOICE_HOME_ASSISTANT_URL:-http://192.168.50.10:8123}"
 PACKAGE='com.msp1974.vacompanion'
 STATE="${HOUSEVOICE_STATE_DIR:-$HOME/.local/state/housevoice-adb}"
 CHECK_INTERVAL=30
@@ -108,6 +109,16 @@ network_validated() {
     grep -q 'Transports: WIFI.*VALIDATED'
 }
 
+home_assistant_reachable() {
+  local status
+  status="$(curl -sS -o /dev/null --connect-timeout 2 --max-time 4 \
+    -w '%{http_code}' "${HOME_ASSISTANT_URL%/}/api/" 2>/dev/null || true)"
+  case "$status" in
+    200|401) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 device_busy() {
   local serial="$1" uid
   uid="$("$ADB" -s "$serial" shell dumpsys package "$PACKAGE" 2>/dev/null |
@@ -188,6 +199,11 @@ recover_frontend() {
   fi
   if [ "$state" != stuck ] || ! network_validated "$serial"; then
     printf '0\n' > "$STATE/$room.failures"
+    return 0
+  fi
+  if ! home_assistant_reachable; then
+    printf '0\n' > "$STATE/$room.failures"
+    log_event "room=$room frontend=stuck action=defer_home_assistant_unavailable"
     return 0
   fi
 
