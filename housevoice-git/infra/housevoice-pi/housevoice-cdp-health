@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Evaluate authenticated Home Assistant frontend health through local CDP."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import socket
+import struct
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+def classify(value: dict) -> dict:
+    href = str(value.get("href", ""))
+    connected = value.get("connected")
+    initialized = bool(value.get("initialized"))
+    auth_stuck = (
+        "external_auth=1" in href
+        or bool(value.get("initPage"))
+        or bool(value.get("authPage"))
+    )
+    if initialized and connected is True and not auth_stuck:
+        state = "ready"
+    elif auth_stuck or not initialized or connected is False:
+        state = "stuck"
+    else:
+        state = "unknown"
+    return {
+        "state": state,
+        "href": href,
+        "path": value.get("path", ""),
+        "readyState": value.get("readyState", ""),
+        "initialized": initialized,
+        "connected": connected,
+        "busy": bool(value.get("busy")),
+        "busyReasons": value.get("busyReasons", []),
+    }
+
+
+def websocket_command(url: str, payload: dict, timeout: float) -> dict:
+    parsed = urlparse(url)
+    if parsed.scheme != "ws" or not parsed.hostname:
+        raise ValueError("only ws:// CDP targets are supported")
+    sock = socket.create_connection((parsed.hostname, parsed.port or 80), timeout)
+    sock.settimeout(timeout)
+    key = base64.b64encode(os.urandom(16)).decode()
+    path = parsed.path or "/"
+    if parsed.query:
+        path += f"?{parsed.query}"
+    request = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {parsed.netloc}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    sock.sendall(request.encode())
+    response = b""
+    while b"\r\n\r\n" not in response:
+        response += sock.recv(4096)
+        if len(response) > 65536:
+            raise RuntimeError("oversized WebSocket handshake")
+    headers = response.split(b"\r\n\r\n", 1)[0].decode("latin1").split("\r\n")
+    if " 101 " not in headers[0]:
+        raise RuntimeError(f"WebSocket handshake failed: {headers[0]}")
+    accept = ""
+    for header in headers[1:]:
+        if header.lower().startswith("sec-websocket-accept:"):
+            accept = header.split(":", 1)[1].strip()
+    expected = base64.b64encode(
+        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+    ).decode()
+    if accept != expected:
+        raise RuntimeError("invalid WebSocket handshake")
+
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    mask = os.urandom(4)
+    length = len(raw)
+    header = bytearray([0x81])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.extend([0xFE])
+        header.extend(struct.pack("!H", length))
+    else:
+        header.extend([0xFF])
+        header.extend(struct.pack("!Q", length))
+    sock.sendall(header + mask + bytes(byte ^ mask[i % 4] for i, byte in enumerate(raw)))
+
+    def receive_exact(size: int) -> bytes:
+        data = b""
+        while len(data) < size:
+            part = sock.recv(size - len(data))
+            if not part:
+                raise RuntimeError("CDP WebSocket closed")
+            data += part
+        return data
+
+    while True:
+        first, second = receive_exact(2)
+        opcode = first & 0x0F
+        size = second & 0x7F
+        if size == 126:
+            size = struct.unpack("!H", receive_exact(2))[0]
+        elif size == 127:
+            size = struct.unpack("!Q", receive_exact(8))[0]
+        if second & 0x80:
+            server_mask = receive_exact(4)
+        else:
+            server_mask = None
+        body = receive_exact(size)
+        if server_mask:
+            body = bytes(byte ^ server_mask[i % 4] for i, byte in enumerate(body))
+        if opcode == 0x9:
+            sock.sendall(bytes([0x8A, len(body)]) + body)
+            continue
+        if opcode == 0x8:
+            raise RuntimeError("CDP WebSocket closed")
+        if opcode != 0x1:
+            continue
+        message = json.loads(body)
+        if message.get("id") == payload["id"]:
+            sock.close()
+            return message
+
+
+def live_health(port: int, config: dict, timeout: float) -> dict:
+    with urllib.request.urlopen(
+        f"http://127.0.0.1:{port}/json/list", timeout=timeout
+    ) as response:
+        pages = [
+            page
+            for page in json.load(response)
+            if page.get("type") == "page" and page.get("webSocketDebuggerUrl")
+        ]
+    if not pages:
+        return {"state": "stuck", "busy": False, "busyReasons": [], "detail": "no_page"}
+
+    expression = r"""
+(() => {
+  const config = CONFIG;
+  const root = document.querySelector("home-assistant");
+  const hass = root?.hass;
+  const reasons = [];
+  const walkieActive = (node) => {
+    for (const element of node.querySelectorAll?.("*") || []) {
+      if (element.localName?.startsWith("housevoice-walkie-v") &&
+          element.hasAttribute("active")) return true;
+      if (element.shadowRoot && walkieActive(element.shadowRoot)) return true;
+    }
+    return false;
+  };
+  if (walkieActive(document)) reasons.push("walkie");
+  if ([...document.querySelectorAll("audio,video")].some(
+      media => !media.paused && !media.ended)) reasons.push("web_media");
+  if (window.speechSynthesis?.speaking) reasons.push("speech");
+  const state = entity => hass?.states?.[entity]?.state;
+  if (["playing", "buffering"].includes(state(config.mediaEntity)))
+    reasons.push("music");
+  const assist = state(config.assistEntity);
+  if (assist && !["idle", "unknown", "unavailable"].includes(assist))
+    reasons.push("voice");
+  for (const entity of config.timerEntities || []) {
+    if (["active", "paused"].includes(state(entity))) {
+      reasons.push("timer");
+      break;
+    }
+  }
+  return {
+    href: location.href,
+    path: location.pathname,
+    readyState: document.readyState,
+    initPage: Boolean(document.querySelector("ha-init-page")),
+    authPage: location.pathname.startsWith("/auth/"),
+    initialized: Boolean(hass),
+    connected: hass?.connection?.connected ?? null,
+    busy: reasons.length > 0,
+    busyReasons: reasons,
+  };
+})()
+""".replace("CONFIG", json.dumps(config, separators=(",", ":")))
+    message = websocket_command(
+        pages[0]["webSocketDebuggerUrl"],
+        {
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {"expression": expression, "returnByValue": True},
+        },
+        timeout,
+    )
+    result = message.get("result", {}).get("result", {})
+    exception = message.get("result", {}).get("exceptionDetails")
+    if result.get("subtype") == "error" or exception:
+        description = (
+            (exception or {}).get("exception", {}).get("description")
+            or (exception or {}).get("text")
+            or "unknown exception"
+        )
+        raise RuntimeError(f"CDP Runtime.evaluate failed: {description}")
+    value = result.get("value")
+    if not isinstance(value, dict):
+        raise RuntimeError("CDP returned no health value")
+    return classify(value)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--config", default="{}")
+    parser.add_argument("--fixture", type=Path)
+    parser.add_argument("--timeout", type=float, default=4)
+    args = parser.parse_args()
+    try:
+        if args.fixture:
+            value = json.loads(args.fixture.read_text())
+            result = classify(value)
+        else:
+            if not args.port:
+                parser.error("--port is required without --fixture")
+            result = live_health(args.port, json.loads(args.config), args.timeout)
+    except Exception as error:
+        result = {
+            "state": "unknown",
+            "busy": False,
+            "busyReasons": [],
+            "error": type(error).__name__,
+            "detail": str(error)[:160],
+        }
+    print(json.dumps(result, separators=(",", ":"), sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

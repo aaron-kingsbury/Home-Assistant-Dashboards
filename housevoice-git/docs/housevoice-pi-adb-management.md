@@ -21,6 +21,8 @@ ADB port `5037` and all CDP ports listen only on `127.0.0.1`.
 
 - ADB launcher: `/home/pi/.local/bin/housevoice-adb`
 - Recovery loop: `/home/pi/.local/libexec/housevoice-adb-recovery`
+- Credential-free CDP health helper:
+  `/home/pi/.local/libexec/housevoice-cdp-health`
 - User service:
   `/home/pi/.config/systemd/user/housevoice-adb-recovery.service`
 - State directory: `/home/pi/.local/state/housevoice-adb`
@@ -60,16 +62,40 @@ systemctl --user enable --now housevoice-adb-recovery.service
 ```
 
 The Pi's graphical kiosk session logs in as `pi`, which starts the enabled user
-service. User lingering remains disabled. The service starts its loopback ADB
-server, authenticates only the three fixed serials, preserves healthy
-transports and CDP forwards, and checks for recovery every 30 seconds.
+service. User lingering remains disabled. The one service starts its loopback
+ADB server, authenticates only the configured serials, preserves healthy
+transports and CDP forwards, and checks each display every 30 seconds.
 
-Parents also has a bounded VACA frontend recovery check. A CDP target alone is
-not considered healthy when the WebView remains on Home Assistant's
-`external_auth=1` initialization page after Wi-Fi is validated. Three
-consecutive checks trigger a VACA-only process restart; a ten-minute cooldown
-prevents restart loops. Pairing, OAuth credentials, application data, Home
-Assistant configuration, and the other displays are not changed.
+Parents, Cora, and Graham are rows in the recovery loop's `DISPLAYS` table.
+Each row contains the fixed ADB serial, CDP port, boot grace period, Assist
+Satellite entity, Music Assistant player, and applicable timer entities. A
+commented Kitchen row documents the schema but has placeholder documentation
+addresses and entities; it does not register or probe nonexistent hardware.
+
+The standard-library Python helper uses CDP `Runtime.evaluate` to inspect the
+actual WebView. A healthy result requires an initialized Home Assistant frontend
+and a connected Home Assistant WebSocket. An `external_auth=1` URL, init/auth
+page, missing frontend object, or disconnected WebSocket is unhealthy; a page
+title or CDP target alone is not sufficient.
+
+Recovery state is independent and persisted per display:
+
+- Per-device boot-ID/process-marker grace: Parents 75 seconds; Cora and Graham
+  90 seconds.
+- Three consecutive unhealthy checks before recovery.
+- Ten-minute restart cooldown per display.
+- Two-minute global spacing between display restarts to prevent cascades.
+- Validated Android Wi-Fi is required immediately before recovery.
+- Only the affected VACA process is restarted. App data, refresh credentials,
+  pairing, Home Assistant configuration, and healthy displays are untouched.
+
+Before restart, the watchdog defers for an active Walkie call, browser media,
+speech, Music Assistant playback, Assist voice session, timer, VACA audio
+playback, or Android media session. Continuous wake-word microphone capture is
+not treated as busy because it is normal while VACA is idle. Recovery events
+are written to journald and to
+`~/.local/state/housevoice-adb/recovery-events.log`; the local file is capped at
+200 lines.
 
 Useful commands:
 
@@ -81,6 +107,8 @@ journalctl --user -u housevoice-adb-recovery.service --no-pager
 ~/.local/bin/housevoice-adb devices -l
 ss -lnt | grep -E ':(5037|9222|9225|9226)\b'
 curl -fsS http://127.0.0.1:9222/json/list
+~/.local/libexec/housevoice-cdp-health --port 9222 --config '{}'
+tail -n 50 ~/.local/state/housevoice-adb/recovery-events.log
 ```
 
 OpenCode tunnel files:
@@ -116,7 +144,7 @@ If the Pi's SD card fails:
      "$HOME/.local/opt/housevoice-adb-debian/root/usr/bin/adb" version
    ```
 
-5. Restore the three credential-free files from `infra/housevoice-pi/` to their
+5. Restore the credential-free files from `infra/housevoice-pi/` to their
    documented locations and permissions.
 6. Securely restore the existing Mac ADB key pair into `/home/pi/.android/`.
    Never send it unencrypted, place it in Git, or generate a replacement.
@@ -145,6 +173,19 @@ On 2026-11-30, Parents passed a full Android reboot and a controlled
 stuck-external-auth simulation. The Pi detected the stuck page on three
 consecutive checks, restarted only the Parents VACA process, and restored the
 authenticated dashboard and Wyoming identity automatically.
+
+The same day, Cora and Graham were confirmed to use VACA `0.13.5` build `6304`
+with the same persisted `refresh_token` and `paired_device_id` mechanism as
+Parents. Their live CDP checks showed initialized Home Assistant frontends and
+connected WebSockets. Credential-free fixtures then simulated Cora-only and
+Graham-only external-auth failures: each display kept its own counter and
+reached only a dry-run `would_restart`. A Walkie-busy fixture produced
+`defer_busy`. No child display process or physical device was restarted.
+
+The encrypted automated Pi backup includes all of `${HOME}`. Neither
+`~/.local/libexec/housevoice-adb-recovery` nor
+`~/.local/libexec/housevoice-cdp-health` matches an exclusion. The enabled
+`housevoice-backup.timer` therefore covers both live files.
 
 Evidence log:
 `/data/v2/cache/opencode/housevoice-pi-final-acceptance-20261128.jsonl`.

@@ -6,6 +6,8 @@ configuration:
 - `housevoice-adb` → `/home/pi/.local/bin/housevoice-adb` (`0755`)
 - `housevoice-adb-recovery` →
   `/home/pi/.local/libexec/housevoice-adb-recovery` (`0755`)
+- `housevoice-cdp-health` →
+  `/home/pi/.local/libexec/housevoice-cdp-health` (`0755`)
 - `housevoice-adb-recovery.service` →
   `/home/pi/.config/systemd/user/housevoice-adb-recovery.service` (`0644`)
 - `housevoice-backup` → `/home/pi/.local/bin/housevoice-backup` (`0755`)
