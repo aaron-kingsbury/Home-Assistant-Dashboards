@@ -64,6 +64,13 @@ service. User lingering remains disabled. The service starts its loopback ADB
 server, authenticates only the three fixed serials, preserves healthy
 transports and CDP forwards, and checks for recovery every 30 seconds.
 
+Parents also has a bounded VACA frontend recovery check. A CDP target alone is
+not considered healthy when the WebView remains on Home Assistant's
+`external_auth=1` initialization page after Wi-Fi is validated. Three
+consecutive checks trigger a VACA-only process restart; a ten-minute cooldown
+prevents restart loops. Pairing, OAuth credentials, application data, Home
+Assistant configuration, and the other displays are not changed.
+
 Useful commands:
 
 ```bash
@@ -133,6 +140,11 @@ On 2026-11-28:
   targets recorded zero failures and zero transitions.
 - Actual-device screenshots showed the Parents, Cora, and Graham dashboards
   rendered correctly after split DNS was restored.
+
+On 2026-11-30, Parents passed a full Android reboot and a controlled
+stuck-external-auth simulation. The Pi detected the stuck page on three
+consecutive checks, restarted only the Parents VACA process, and restored the
+authenticated dashboard and Wyoming identity automatically.
 
 Evidence log:
 `/data/v2/cache/opencode/housevoice-pi-final-acceptance-20261128.jsonl`.

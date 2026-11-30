@@ -4,6 +4,10 @@ umask 077
 ADB="$HOME/.local/bin/housevoice-adb"
 PACKAGE='com.msp1974.vacompanion'
 STATE="$HOME/.local/state/housevoice-adb"
+PARENTS_RESTART_STAMP="$STATE/parents-vaca-restart"
+PARENTS_RESTART_COOLDOWN=600
+PARENTS_STUCK_THRESHOLD=3
+parents_stuck_checks=0
 mkdir -p "$STATE"
 
 transport_state() {
@@ -36,6 +40,78 @@ cdp_ready() {
     >/dev/null 2>&1
 }
 
+parents_frontend_state() {
+  curl -fsS --max-time 4 "http://127.0.0.1:9222/json/list" |
+    python3 -c '
+import html
+import json
+import sys
+
+pages = [page for page in json.load(sys.stdin) if page.get("type") == "page"]
+if not pages:
+    print("missing")
+    raise SystemExit
+
+page = pages[0]
+url = page.get("url", "")
+title = html.unescape(page.get("title", ""))
+if "/parents-room/" in url and "external_auth=1" not in url and title != "Home Assistant":
+    print("ready")
+elif "external_auth=1" in url or title == "Home Assistant":
+    print("stuck")
+else:
+    print("ready")
+' 2>/dev/null || printf 'missing\n'
+}
+
+network_validated() {
+  "$ADB" -s "$1" shell dumpsys connectivity 2>/dev/null |
+    grep -q 'Transports: WIFI.*VALIDATED'
+}
+
+recover_parents_frontend() {
+  local serial="$1" state now last old_pid new_pid
+  state="$(parents_frontend_state)"
+  if [ "$state" = ready ]; then
+    parents_stuck_checks=0
+    return 0
+  fi
+  if [ "$state" != stuck ] || ! network_validated "$serial"; then
+    parents_stuck_checks=0
+    return 0
+  fi
+
+  parents_stuck_checks=$((parents_stuck_checks + 1))
+  if [ "$parents_stuck_checks" -lt "$PARENTS_STUCK_THRESHOLD" ]; then
+    printf '%s room=parents frontend=stuck check=%s/%s action=wait\n' \
+      "$(date -u +%FT%TZ)" "$parents_stuck_checks" "$PARENTS_STUCK_THRESHOLD"
+    return 0
+  fi
+
+  now="$(date +%s)"
+  last=0
+  if [ -r "$PARENTS_RESTART_STAMP" ]; then
+    read -r last < "$PARENTS_RESTART_STAMP" || last=0
+  fi
+  case "$last" in ''|*[!0-9]*) last=0;; esac
+  if [ $((now - last)) -lt "$PARENTS_RESTART_COOLDOWN" ]; then
+    printf '%s room=parents frontend=stuck action=cooldown\n' "$(date -u +%FT%TZ)"
+    parents_stuck_checks=0
+    return 0
+  fi
+
+  old_pid="$("$ADB" -s "$serial" shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' | awk 'NR==1{print $1}')"
+  "$ADB" -s "$serial" shell am force-stop "$PACKAGE" >/dev/null 2>&1 || true
+  sleep 2
+  "$ADB" -s "$serial" shell am start -n "$PACKAGE/.MainActivity" >/dev/null 2>&1 || true
+  sleep 3
+  new_pid="$("$ADB" -s "$serial" shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' | awk 'NR==1{print $1}')"
+  printf '%s\n' "$now" > "$PARENTS_RESTART_STAMP"
+  parents_stuck_checks=0
+  printf '%s room=parents frontend=stuck action=vaca_restart old_pid=%s new_pid=%s\n' \
+    "$(date -u +%FT%TZ)" "${old_pid:-none}" "${new_pid:-none}"
+}
+
 ensure_cdp() {
   local room="$1" serial="$2" port="$3" pid socket
   cdp_ready "$port" && return 0
@@ -58,6 +134,7 @@ process_device() {
   local room="$1" serial="$2" port="$3"
   if ensure_transport "$room" "$serial"; then
     ensure_cdp "$room" "$serial" "$port" || true
+    [ "$room" != parents ] || recover_parents_frontend "$serial"
   fi
 }
 
