@@ -2,7 +2,7 @@
   "resources": [
     {
       "type": "module",
-      "url": "/local/housevoice/housevoice-light-control.js?v=5"
+      "url": "/local/housevoice/housevoice-light-control.js?v=10"
     }
   ]
 }

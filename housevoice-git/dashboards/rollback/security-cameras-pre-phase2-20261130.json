@@ -1,0 +1,109 @@
+{
+  "views": [
+    {
+      "card_mod": {
+        "style": ":host{--primary-background-color:#071927;--card-background-color:#10283d;--primary-text-color:#f4f8fb}"
+      },
+      "cards": [
+        {
+          "card_mod": {
+            "style": "ha-card{background:#10283d;color:#f4f8fb;border:1px solid rgba(146,180,207,.24);border-radius:18px}"
+          },
+          "content": "# HouseVoice Cameras\nVerified live cameras are shown first. Unavailable cameras remain visible for status only.",
+          "type": "markdown"
+        },
+        {
+          "cards": [
+            {
+              "camera_image": "camera.front_door_fluent_2",
+              "camera_view": "live",
+              "entities": [
+                "binary_sensor.front_door_person_2",
+                "binary_sensor.front_door_visitor_2"
+              ],
+              "title": "Front Door",
+              "type": "picture-glance"
+            },
+            {
+              "camera_image": "camera.garage_fluent",
+              "camera_view": "live",
+              "entities": [],
+              "title": "Garage",
+              "type": "picture-glance"
+            }
+          ],
+          "columns": 2,
+          "square": false,
+          "type": "grid"
+        },
+        {
+          "entities": [
+            "camera.outside_back_yard_fluent",
+            "camera.culdesac_view_fluent",
+            "camera.side_yard_fluent",
+            "camera.driveway_fluent"
+          ],
+          "show_header_toggle": false,
+          "title": "Unavailable Camera Records",
+          "type": "entities"
+        }
+      ],
+      "icon": "mdi:cctv",
+      "path": "all",
+      "title": "All Cameras",
+      "type": "masonry"
+    },
+    {
+      "cards": [
+        {
+          "camera_image": "camera.front_door_fluent_2",
+          "camera_view": "live",
+          "entities": [
+            "binary_sensor.front_door_person_2",
+            "binary_sensor.front_door_visitor_2",
+            "binary_sensor.front_door_motion_2"
+          ],
+          "title": "Front Door — Live",
+          "type": "picture-glance"
+        },
+        {
+          "entities": [
+            "camera.culdesac_view_fluent",
+            "camera.driveway_fluent"
+          ],
+          "show_header_toggle": false,
+          "title": "Other Front Cameras — Unavailable",
+          "type": "entities"
+        }
+      ],
+      "icon": "mdi:home-import-outline",
+      "path": "front-yard",
+      "title": "Front Yard",
+      "type": "masonry"
+    },
+    {
+      "cards": [
+        {
+          "camera_image": "camera.garage_fluent",
+          "camera_view": "live",
+          "entities": [],
+          "title": "Garage — Live",
+          "type": "picture-glance"
+        },
+        {
+          "entities": [
+            "camera.outside_back_yard_fluent",
+            "camera.side_yard_fluent"
+          ],
+          "show_header_toggle": false,
+          "title": "Back and Side Yard — Unavailable",
+          "type": "entities"
+        }
+      ],
+      "icon": "mdi:home-export-outline",
+      "path": "backyard",
+      "title": "Backyard",
+      "type": "masonry"
+    }
+  ]
+}

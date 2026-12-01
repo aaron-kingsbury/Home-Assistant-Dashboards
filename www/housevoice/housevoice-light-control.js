@@ -1,3 +1,5 @@
+import("./security-cameras.js?v=5");
+
 class HouseVoiceLightControl extends HTMLElement {
   setConfig(config) {
     if (!config || !config.entity) throw new Error("housevoice-light-control requires an entity");
