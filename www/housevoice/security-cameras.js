@@ -2,6 +2,8 @@
   const TAG = "housevoice-security-cameras";
   const ROOT = "media-source://reolink";
   const CACHE_TTL = 120000;
+  const PLAYBACK_RATES = [0.5, 1, 1.5, 2, 4, 8, 16];
+  const GROUP_SIZES = [1800, 3600];
   const EVENT_ICONS = {
     Motion: "motion-sensor",
     Person: "account",
@@ -40,6 +42,24 @@
     new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit", second: "2-digit" }).format(
       new Date(2000, 0, 1, 0, 0, Math.max(0, seconds || 0))
     );
+  const fmtDuration = (seconds) => {
+    const value = Math.max(0, Number(seconds) || 0);
+    const hours = Math.floor(value / 3600);
+    const minutes = Math.floor((value % 3600) / 60);
+    const secs = Math.floor(value % 60);
+    return hours
+      ? `${hours}:${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}`
+      : `${minutes}:${String(secs).padStart(2, "0")}`;
+  };
+  const nvrTimeId = (date, seconds) => {
+    const [year, month, day] = String(date || "").split("-").map(Number);
+    const value = new Date(Date.UTC(year, month - 1, day, 0, 0, Math.max(0, Math.floor(seconds))));
+    return `${value.getUTCFullYear()}${String(value.getUTCMonth() + 1).padStart(2, "0")}${String(
+      value.getUTCDate()
+    ).padStart(2, "0")}${String(value.getUTCHours()).padStart(2, "0")}${String(
+      value.getUTCMinutes()
+    ).padStart(2, "0")}${String(value.getUTCSeconds()).padStart(2, "0")}`;
+  };
   const fmtBytes = (value) => {
     const number = Number(value);
     if (!Number.isFinite(number)) return value || "Unavailable";
@@ -85,6 +105,21 @@
       this.selectedClip = -1;
       this.eventType = "all";
       this.playbackRate = 1;
+      const rateProbe = document.createElement("video");
+      this.playbackRates = PLAYBACK_RATES.filter((rate) => {
+        try {
+          rateProbe.playbackRate = rate;
+          return rateProbe.playbackRate === rate;
+        } catch {
+          return false;
+        }
+      });
+      this.groupSize = 1800;
+      this.mediaOffset = 0;
+      this.currentPosition = 0;
+      this.scrubberDragging = false;
+      this.pendingAutoplay = true;
+      this.positionFrame = 0;
       this.requested = new URLSearchParams(location.search);
       if (["sub", "main"].includes(this.requested.get("quality"))) {
         this.resolution = this.requested.get("quality");
@@ -94,6 +129,7 @@
       this.url = "";
       this.urlResolvedAt = 0;
       this.retryFreshUrl = true;
+      this.recovering = false;
       if (!this.shadowRoot) this.attachShadow({ mode: "open" });
       this.renderShell();
     }
@@ -273,6 +309,47 @@
       };
     }
 
+    groupedRecordings() {
+      if (!GROUP_SIZES.includes(this.groupSize)) this.groupSize = 1800;
+      const groups = [];
+      for (let start = 0; start < 86400; start += this.groupSize) {
+        const end = Math.min(86400, start + this.groupSize);
+        const clips = this.recordings
+          .map((clip, index) => ({ clip, index }))
+          .filter(({ clip }) => clip.start < end && clip.end > start);
+        if (!clips.length) continue;
+        const spans = clips
+          .map(({ clip }) => [Math.max(start, clip.start), Math.min(end, clip.end)])
+          .sort((a, b) => a[0] - b[0]);
+        const merged = [];
+        spans.forEach(([spanStart, spanEnd]) => {
+          const previous = merged[merged.length - 1];
+          if (previous && spanStart <= previous[1] + 2) previous[1] = Math.max(previous[1], spanEnd);
+          else merged.push([spanStart, spanEnd]);
+        });
+        const coverage = merged.reduce((total, span) => total + span[1] - span[0], 0);
+        groups.push({ start, end, clips, spans: merged, coverage });
+      }
+      return groups;
+    }
+
+    selectedGroupStart() {
+      const clip = this.recordings[this.selectedClip];
+      return clip ? Math.floor(clip.start / this.groupSize) * this.groupSize : -1;
+    }
+
+    sourceAtOffset(source, offset) {
+      if (!source?.id || offset <= 0) return source?.id;
+      const marker = source.id.indexOf("FILE|");
+      if (marker < 0) return source.id;
+      const prefix = source.id.slice(0, marker);
+      const parts = source.id.slice(marker).split("|");
+      if (parts.length < 7) return source.id;
+      parts[parts.length - 2] = nvrTimeId(this.selectedDate, source.start + offset);
+      parts[parts.length - 1] = nvrTimeId(this.selectedDate, source.start + source.duration);
+      return `${prefix}${parts.join("|")}`;
+    }
+
     dateValue(value) {
       const parts = String(value || "").split(/[/-]/).map(Number);
       return parts.length === 3 ? parts[0] * 10000 + parts[1] * 100 + parts[2] : 0;
@@ -296,6 +373,18 @@
       }).formatToParts(new Date());
       const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
       return `${values.year}-${values.month}-${values.day}`;
+    }
+
+    currentDaySeconds() {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: this._hass?.config?.time_zone || "UTC",
+        hour12: false,
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      }).formatToParts(new Date());
+      const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+      return Number(values.hour) * 3600 + Number(values.minute) * 60 + Number(values.second);
     }
 
     async loadEvents() {
@@ -325,6 +414,8 @@
       this.stopVideo();
       this.selectedCamera = index;
       this.selectedClip = -1;
+      this.mediaOffset = 0;
+      this.currentPosition = 0;
       this.selectedDate = "";
       this.dateItems = [];
       await this.loadDates();
@@ -335,6 +426,8 @@
       this.stopVideo();
       this.resolution = value;
       this.selectedClip = -1;
+      this.mediaOffset = 0;
+      this.currentPosition = 0;
       await this.loadDates();
     }
 
@@ -342,10 +435,12 @@
       this.stopVideo();
       this.selectedDate = value;
       this.selectedClip = -1;
+      this.mediaOffset = 0;
+      this.currentPosition = 0;
       await this.loadDay();
     }
 
-    async play(index, eventId = "", preserveRetry = false) {
+    async play(index, eventId = "", preserveRetry = false, offset = 0, shouldPlay = true) {
       const source = eventId
         ? this.events.find((clip) => clip.id === eventId)
         : this.recordings[index];
@@ -357,13 +452,17 @@
         );
         this.selectedClip = nearest;
       }
+      const selected = this.recordings[this.selectedClip] || source;
+      this.mediaOffset = Math.max(0, Math.min(selected.duration - 0.25, Number(offset) || 0));
+      this.currentPosition = this.mediaOffset;
+      this.pendingAutoplay = shouldPlay;
       this.message = "";
       this.loadingVideo = true;
       this.renderPlayer();
       try {
         const resolved = await this._hass.callWS({
           type: "media_source/resolve_media",
-          media_content_id: source.id,
+          media_content_id: this.sourceAtOffset(selected, this.mediaOffset),
         });
         this.url = this._hass.hassUrl(resolved.url);
         this.urlResolvedAt = Date.now();
@@ -371,7 +470,8 @@
         this.loadingVideo = false;
         this.renderPlayer();
         const video = this.shadowRoot.querySelector("video");
-        await video?.play().catch(() => {});
+        if (video && shouldPlay) await video.play().catch(() => {});
+        this.updateSelectedGroup();
       } catch (error) {
         this.loadingVideo = false;
         this.message = `Playback could not be opened: ${error.message || error}`;
@@ -380,21 +480,27 @@
     }
 
     async recoverPlayback() {
-      if (this.retryFreshUrl && this.selectedClip >= 0) {
-        this.retryFreshUrl = false;
-        await this.play(this.selectedClip, "", true);
-        return;
+      if (this.recovering) return;
+      this.recovering = true;
+      try {
+        if (this.retryFreshUrl && this.selectedClip >= 0) {
+          this.retryFreshUrl = false;
+          await this.play(this.selectedClip, "", true, this.currentPosition, this.pendingAutoplay);
+          return;
+        }
+        if (this.resolution === "main") {
+          const wantedStart = this.recordings[this.selectedClip]?.start || 0;
+          this.message = "High-resolution playback is not supported here. Loading low resolution.";
+          await this.selectResolution("sub");
+          const index = this.recordings.findIndex((clip) => clip.start >= wantedStart);
+          if (index >= 0) await this.play(index, "", false, 0, this.pendingAutoplay);
+          return;
+        }
+        this.message = "Playback failed after refreshing the temporary URL.";
+        this.renderPlayerMessage();
+      } finally {
+        this.recovering = false;
       }
-      if (this.resolution === "main") {
-        const wantedStart = this.recordings[this.selectedClip]?.start || 0;
-        this.message = "High-resolution playback is not supported here. Loading low resolution.";
-        await this.selectResolution("sub");
-        const index = this.recordings.findIndex((clip) => clip.start >= wantedStart);
-        if (index >= 0) await this.play(index);
-        return;
-      }
-      this.message = "Playback failed after refreshing the temporary URL.";
-      this.renderPlayer();
     }
 
     seekTimeline(event) {
@@ -403,10 +509,10 @@
       const index = this.recordings.findIndex((clip) => seconds >= clip.start && seconds < clip.end);
       if (index < 0) {
         this.message = `No recording covers ${fmtTime(seconds)}.`;
-        this.renderPlayer();
+        this.renderPlayerMessage();
         return;
       }
-      this.play(index);
+      this.play(index, "", false, seconds - this.recordings[index].start, true);
     }
 
     seekClock(value) {
@@ -414,31 +520,71 @@
       const index = this.recordings.findIndex((clip) => seconds >= clip.start && seconds < clip.end);
       if (index < 0) {
         this.message = `No recording covers ${fmtTime(seconds)}.`;
-        this.renderPlayer();
+        this.renderPlayerMessage();
         return;
       }
-      this.play(index);
+      this.play(index, "", false, seconds - this.recordings[index].start, true);
     }
 
-    skip(seconds) {
+    async skip(seconds) {
       const video = this.shadowRoot.querySelector("video");
       if (!video) return;
-      const target = video.currentTime + seconds;
-      if (target >= video.duration && seconds > 0 && this.selectedClip < this.recordings.length - 1) {
-        const current = this.recordings[this.selectedClip];
-        const next = this.recordings[this.selectedClip + 1];
-        if (next.start - current.end <= 2) this.play(this.selectedClip + 1);
-        else this.message = "The next recording is separated by a gap.";
-      } else {
-        video.currentTime = Math.max(0, Math.min(video.duration || 0, target));
+      const current = this.recordings[this.selectedClip];
+      if (!current) return;
+      const absoluteTarget = current.start + this.mediaOffset + video.currentTime + seconds;
+      const index = this.recordings.findIndex(
+        (clip) => absoluteTarget >= clip.start && absoluteTarget < clip.end
+      );
+      if (index >= 0) {
+        await this.seekClipPosition(index, absoluteTarget - this.recordings[index].start);
+        return;
       }
+      const adjacent =
+        seconds > 0
+          ? this.recordings.findIndex((clip) => clip.start > absoluteTarget)
+          : this.recordings.findLastIndex((clip) => clip.end <= absoluteTarget);
+      this.message =
+        adjacent >= 0
+          ? `No recording covers ${fmtTime(absoluteTarget)}. Use ${
+              seconds > 0 ? "Next" : "Previous"
+            } to cross the gap.`
+          : seconds > 0
+            ? "End of available recordings."
+            : "Start of available recordings.";
       this.renderPlayerMessage();
+    }
+
+    async seekClipPosition(index, offset, shouldPlay) {
+      const video = this.shadowRoot.querySelector("video");
+      const wasPlaying = shouldPlay ?? (video ? !video.paused : this.pendingAutoplay);
+      const clip = this.recordings[index];
+      if (!clip) return;
+      const target = Math.max(0, Math.min(clip.duration - 0.25, Number(offset) || 0));
+      if (index === this.selectedClip && video) {
+        const mediaTime = target - this.mediaOffset;
+        for (let range = 0; range < video.seekable.length; range += 1) {
+          if (
+            mediaTime >= video.seekable.start(range) - 0.1 &&
+            mediaTime <= video.seekable.end(range) + 0.1
+          ) {
+            video.currentTime = Math.max(0, mediaTime);
+            this.currentPosition = target;
+            this.updateProgress();
+            if (wasPlaying) await video.play().catch(() => {});
+            return;
+          }
+        }
+      }
+      this.message = "Opening the NVR recording at the selected time…";
+      await this.play(index, "", false, target, wasPlaying);
     }
 
     autoAdvance() {
       const current = this.recordings[this.selectedClip];
       const next = this.recordings[this.selectedClip + 1];
-      if (current && next && next.start - current.end <= 2) this.play(this.selectedClip + 1);
+      if (current && next && next.start - current.end <= 2) {
+        this.play(this.selectedClip + 1, "", false, 0, true);
+      }
       else {
         this.message = next ? "Playback stopped at a recording gap." : "End of available recordings.";
         this.renderPlayerMessage();
@@ -454,6 +600,8 @@
     }
 
     stopVideo() {
+      cancelAnimationFrame(this.positionFrame);
+      this.positionFrame = 0;
       const video = this.shadowRoot?.querySelector("video");
       if (video) {
         video.pause();
@@ -461,6 +609,75 @@
         video.load();
       }
       this.url = "";
+    }
+
+    updateProgress(previewPosition) {
+      const video = this.shadowRoot?.querySelector("video");
+      const clip = this.recordings[this.selectedClip];
+      if (!clip) return;
+      const position = Math.max(
+        0,
+        Math.min(
+          clip.duration,
+          previewPosition ?? this.mediaOffset + (Number(video?.currentTime) || 0)
+        )
+      );
+      if (!this.scrubberDragging && previewPosition === undefined) this.currentPosition = position;
+      const range = this.shadowRoot.querySelector("#playback-scrubber");
+      const elapsed = this.shadowRoot.querySelector("#elapsed");
+      const recordingTime = this.shadowRoot.querySelector("#recording-time");
+      const playPause = this.shadowRoot.querySelector("#play-pause");
+      const positionLine = this.shadowRoot.querySelector("#timeline-position");
+      if (range && !this.scrubberDragging) range.value = String(position);
+      if (elapsed) elapsed.textContent = `${fmtDuration(position)} / ${fmtDuration(clip.duration)}`;
+      if (recordingTime) recordingTime.textContent = fmtTime(clip.start + position);
+      if (playPause && video) {
+        playPause.innerHTML = `<ha-icon icon="mdi:${video.paused ? "play" : "pause"}"></ha-icon>${
+          video.paused ? "Play" : "Pause"
+        }`;
+      }
+      if (positionLine) {
+        positionLine.style.left = `${((clip.start + position) / 86400) * 100}%`;
+        positionLine.hidden = false;
+      }
+    }
+
+    startProgressLoop() {
+      cancelAnimationFrame(this.positionFrame);
+      const tick = () => {
+        const video = this.shadowRoot?.querySelector("video");
+        if (!video) return;
+        if (!this.scrubberDragging) this.updateProgress();
+        if (!video.paused && !video.ended) this.positionFrame = requestAnimationFrame(tick);
+      };
+      this.positionFrame = requestAnimationFrame(tick);
+    }
+
+    updateSelectedGroup() {
+      const selectedStart = this.selectedGroupStart();
+      const list = this.shadowRoot?.querySelector(".recording-list");
+      this.shadowRoot?.querySelectorAll("[data-group]").forEach((node) => {
+        const selected = Number(node.dataset.group) === selectedStart;
+        node.classList.toggle("selected", selected);
+        if (selected && list) {
+          const top = node.offsetTop - list.offsetTop;
+          const bottom = top + node.offsetHeight;
+          if (top < list.scrollTop) list.scrollTo({ top, behavior: "smooth" });
+          else if (bottom > list.scrollTop + list.clientHeight) {
+            list.scrollTo({ top: bottom - list.clientHeight, behavior: "smooth" });
+          }
+        }
+      });
+    }
+
+    setBuffering(buffering) {
+      const status = this.shadowRoot?.querySelector("#buffer-state");
+      if (!status) return;
+      status.textContent = buffering
+        ? `Buffering at ${this.playbackRate}×…`
+        : this.playbackRate >= 8
+          ? `${this.playbackRate}× playback may pause while the NVR buffers.`
+          : "";
     }
 
     releaseStreams() {
@@ -514,9 +731,9 @@
         <style>
           :host{display:block;--navy:#071927;--panel:#10283d;--panel2:#0b2134;--blue:#39aeff;--gold:#ffd27a;
             --text:#f4f8fb;--muted:#9fb3c7;color:var(--text);font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-          ha-card{min-height:calc(100dvh - 72px);box-sizing:border-box;padding:clamp(14px,2vw,28px);
-            border:0;border-radius:0;background:radial-gradient(circle at 90% 0,rgba(57,174,255,.15),transparent 34%),var(--navy);color:var(--text)}
-          *{box-sizing:border-box}.top{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:20px}
+          ha-card{min-height:calc(100dvh - 72px);box-sizing:border-box;padding:clamp(24px,3vw,42px) clamp(14px,2vw,28px) clamp(14px,2vw,28px);
+             border:0;border-radius:0;background:radial-gradient(circle at 90% 0,rgba(57,174,255,.15),transparent 34%),var(--navy);color:var(--text)}
+          *{box-sizing:border-box}.top{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:24px;position:relative;z-index:1}
           .brand{display:flex;align-items:center;gap:12px}.brand ha-icon{color:var(--blue);--mdc-icon-size:31px}
           h1{font-size:clamp(23px,3vw,34px);margin:0}.eyebrow{color:var(--blue);font-size:12px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}
           nav{display:flex;gap:5px;padding:5px;background:#06131f;border:1px solid rgba(146,180,207,.18);border-radius:14px}
@@ -530,20 +747,33 @@
           .camera-meta{padding:13px 15px;display:flex;align-items:center;justify-content:space-between}
           .camera-name{font-size:17px;font-weight:800}.status{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:13px}
           .dot{width:8px;height:8px;border-radius:50%;background:#7c8791}.online .dot,.good .dot{background:#4ee49a;box-shadow:0 0 9px #4ee49a}.offline-state .dot,.bad .dot{background:#ff7085}
-          .controls{display:flex;flex-wrap:wrap;gap:9px;align-items:end;margin-bottom:14px}.field{display:grid;gap:5px;min-width:150px;flex:1}
+          main{position:relative;z-index:0}.controls{display:flex;flex-wrap:wrap;gap:9px;align-items:end;margin-bottom:18px}.field{display:grid;gap:5px;min-width:150px;flex:1}
           label{color:var(--muted);font-size:12px;font-weight:700}select,input,button{font:inherit}
           select,input[type=date]{width:100%;padding:10px 12px;color:var(--text);background:#06131f;border:1px solid rgba(146,180,207,.3);border-radius:10px}
           button,.button{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;padding:9px 12px;border:1px solid rgba(57,174,255,.4);
             border-radius:10px;background:#0b2b45;color:var(--text);font-weight:750;cursor:pointer;text-decoration:none}
           button:hover,.button:hover{border-color:var(--blue)}button:disabled{opacity:.4;cursor:default}
-          .playback{display:grid;grid-template-columns:minmax(0,1fr) minmax(250px,330px);gap:16px}.player{padding:14px}
-          video{width:100%;max-height:62vh;background:#02070b;border-radius:12px;display:block}.video-empty{aspect-ratio:16/9;background:#02070b;border-radius:12px;display:grid;place-items:center;color:var(--muted)}
-          .transport{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}.message{min-height:22px;color:var(--gold);font-size:13px;margin-top:8px}
-          .timeline-wrap{padding:14px}.timeline{height:66px;position:relative;background:#06131f;border-radius:10px;overflow:hidden;cursor:crosshair}
+          .playback{display:grid;grid-template-columns:minmax(0,1fr) minmax(290px,350px);gap:16px;align-items:start}.player{padding:14px}
+          .video-shell{aspect-ratio:16/9;background:#02070b;border-radius:12px;overflow:hidden;display:grid;place-items:center}
+          video{width:100%;height:100%;object-fit:contain;background:#02070b;display:block}.video-empty{width:100%;height:100%;display:grid;place-items:center;color:var(--muted)}
+          .transport{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}.transport button,.transport .button{min-height:46px}
+          #play-pause{background:#1678b8;min-width:108px}.message{min-height:22px;color:var(--gold);font-size:13px;margin-top:8px}
+          .scrubber{margin-top:12px;padding:12px;background:#06131f;border-radius:12px}.scrubber input{width:100%;accent-color:var(--blue);cursor:pointer;touch-action:none}
+          .scrubber-meta{display:flex;justify-content:space-between;gap:12px;color:var(--muted);font-size:12px;margin-top:6px}.scrubber-meta strong{color:var(--text)}
+          .buffer-state{min-height:18px;color:var(--gold);font-size:12px;margin-top:5px}.timeline-wrap{padding:14px;margin-top:16px}
+          .timeline{height:66px;position:relative;background:linear-gradient(90deg,#06131f,#06131f);border-radius:10px;overflow:hidden;cursor:crosshair;touch-action:none}
+          .timeline-future{position:absolute;top:0;bottom:0;background:rgba(120,132,143,.22)}
           .coverage{position:absolute;top:16px;height:30px;background:linear-gradient(90deg,#168be0,#39aeff);min-width:2px;border-radius:3px}
+          .timeline-position{position:absolute;top:7px;bottom:7px;width:3px;background:#ffd27a;box-shadow:0 0 8px #ffd27a;z-index:3;pointer-events:none}
           .ticks{display:flex;justify-content:space-between;color:var(--muted);font-size:10px;margin-top:5px}
-          .clips{max-height:56vh;overflow:auto;padding:12px}.clip{display:flex;justify-content:space-between;gap:8px;padding:10px;border-radius:10px;color:var(--muted);cursor:pointer}
-          .clip:hover,.clip.selected{background:#173750;color:var(--text)}.events{display:grid;gap:10px}
+          .recording-list{max-height:72vh;overflow:auto;padding:12px;scroll-behavior:smooth}.group-toggle{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:10px}
+          .group-toggle button.active{background:#1678b8;border-color:var(--blue)}.recording-group{padding:10px;border-radius:12px;color:var(--muted);cursor:pointer;margin-bottom:7px;border:1px solid transparent}
+          .recording-group:hover,.recording-group.selected{background:#173750;color:var(--text);border-color:rgba(57,174,255,.45)}
+          .group-head{display:flex;justify-content:space-between;gap:8px;align-items:center}.group-head strong{font-size:14px}.group-head small{white-space:nowrap}
+          .group-coverage{height:8px;background:#06131f;border-radius:5px;position:relative;overflow:hidden;margin-top:8px}.group-coverage i{position:absolute;top:0;bottom:0;background:var(--blue);border-radius:4px}
+          .group-details{margin-top:8px}.group-details summary{font-size:12px;cursor:pointer}.segments{margin-top:6px;border-top:1px solid rgba(146,180,207,.16)}
+          .clip{display:flex;justify-content:space-between;gap:8px;padding:8px;border-radius:8px;color:var(--muted);cursor:pointer}
+          .clip:hover,.clip.selected{background:#0c2e48;color:var(--text)}.events{display:grid;gap:10px}
           .event{display:grid;grid-template-columns:44px 1fr auto;align-items:center;gap:12px;padding:13px;cursor:pointer}
           .event ha-icon{color:var(--blue);--mdc-icon-size:25px}.event strong{display:block}.event small{color:var(--muted)}
           details.system{margin-top:18px}.system summary{cursor:pointer;color:var(--muted);font-weight:750;padding:11px 2px;list-style:none}
@@ -551,8 +781,9 @@
           .system[open] summary:before{transform:rotate(90deg)}.health{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px}.health-item{padding:12px 14px}
           .health-item small{display:block;color:var(--muted);margin-bottom:4px}.health-item span{text-transform:capitalize;font-weight:800}
           .warning{color:var(--gold)!important}.empty,.loading{padding:36px;text-align:center;color:var(--muted)}.spinner{display:inline-block;width:24px;height:24px;border:3px solid #335068;border-top-color:var(--blue);border-radius:50%;animation:spin 1s linear infinite}
-          @keyframes spin{to{transform:rotate(360deg)}}@media(max-width:760px){ha-card{padding:12px}.top{align-items:flex-start;flex-direction:column}
-            nav{width:100%}nav a{flex:1;justify-content:center;padding:9px 5px}.playback{grid-template-columns:1fr}.clips{max-height:260px}
+          @keyframes spin{to{transform:rotate(360deg)}}@media(max-width:760px){ha-card{padding:24px 12px 12px}.top{align-items:flex-start;flex-direction:column}
+            nav{width:100%}nav a{flex:1;justify-content:center;padding:9px 5px}.playback{grid-template-columns:1fr}.recording-list{max-height:360px}
+            .transport{display:grid;grid-template-columns:repeat(3,1fr)}.transport button,.transport .button{padding:9px 6px}.transport .speed-control{grid-column:span 2}
             .camera-grid{grid-template-columns:1fr}.health{grid-template-columns:1fr 1fr}.event{grid-template-columns:38px 1fr}.event button{grid-column:1/-1}}
         </style>
         <ha-card>
@@ -639,31 +870,89 @@
 
     playbackTemplate() {
       if (!this.cameras.length) return `<div class="empty panel">No replay-capable NVR cameras were discovered.</div>`;
+      const groups = this.groupedRecordings();
+      const selectedGroup = this.selectedGroupStart();
+      const today = this.today();
+      const futureStart =
+        this.selectedDate > today ? 0 : this.selectedDate === today ? this.currentDaySeconds() : 86400;
       return `${this.selectorsTemplate()}
         <div class="playback">
           <section>
             <div class="panel player" id="player"></div>
             <div class="panel timeline-wrap">
-              <div class="timeline" id="timeline">${this.recordings
-                .map(
-                  (clip) =>
-                    `<i class="coverage" style="left:${(clip.start / 86400) * 100}%;width:${Math.max(
+              <div class="timeline" id="timeline" role="slider" aria-label="24-hour recording timeline">
+                ${
+                  futureStart < 86400
+                    ? `<i class="timeline-future" style="left:${(futureStart / 86400) * 100}%;right:0"></i>`
+                    : ""
+                }
+                ${this.recordings
+                 .map(
+                   (clip) =>
+                     `<i class="coverage" style="left:${(clip.start / 86400) * 100}%;width:${Math.max(
                       0.08,
                       (clip.duration / 86400) * 100
-                    )}%"></i>`
-                )
-                .join("")}</div>
+                     )}%"></i>`
+                 )
+                 .join("")}
+                <i id="timeline-position" class="timeline-position" hidden></i>
+              </div>
               <div class="ticks"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></div>
             </div>
           </section>
-          <aside class="panel clips">${this.recordings.length ? this.recordings
-            .map(
-              (clip, index) =>
-                `<div class="clip ${index === this.selectedClip ? "selected" : ""}" data-play="${index}">
-                  <span>${fmtTime(clip.start)}</span><small>${Math.round(clip.duration / 60)} min</small></div>`
-            )
-            .join("") : `<div class="empty">No recording segments on this date.</div>`}</aside>
+          <aside class="panel recording-list">${this.recordingListTemplate(groups, selectedGroup)}</aside>
         </div>${this.healthTemplate()}`;
+    }
+
+    recordingListTemplate(groups = this.groupedRecordings(), selectedGroup = this.selectedGroupStart()) {
+      return `<div class="group-toggle" aria-label="Recording interval size">
+          <button data-group-size="1800" class="${this.groupSize === 1800 ? "active" : ""}">30 minutes</button>
+          <button data-group-size="3600" class="${this.groupSize === 3600 ? "active" : ""}">1 hour</button>
+        </div>
+        ${
+          groups.length
+            ? groups
+                .map((group) => {
+                  const duration = group.end - group.start;
+                  const gaps = Math.max(0, duration - group.coverage);
+                  return `<article class="recording-group ${
+                    group.start === selectedGroup ? "selected" : ""
+                  }" data-group="${group.start}" data-group-play="${group.clips[0].index}" data-group-offset="${Math.max(
+                    0,
+                    group.start - group.clips[0].clip.start
+                  )}">
+                    <div class="group-head"><strong>${fmtTime(group.start)}–${fmtTime(
+                      group.end
+                    )}</strong><small>${Math.round(group.coverage / 60)} min recorded${
+                      gaps > 2 ? ` · ${Math.round(gaps / 60)} min gaps` : ""
+                    }</small></div>
+                    <div class="group-coverage" aria-label="${Math.round(
+                      (group.coverage / duration) * 100
+                    )}% recording coverage">${group.spans
+                      .map(
+                        (span) =>
+                          `<i style="left:${((span[0] - group.start) / duration) * 100}%;width:${
+                            ((span[1] - span[0]) / duration) * 100
+                          }%"></i>`
+                      )
+                      .join("")}</div>
+                    <details class="group-details"><summary>Show individual recordings</summary>
+                      <div class="segments">${group.clips
+                        .map(
+                          ({ clip, index }) =>
+                            `<div class="clip ${
+                              index === this.selectedClip ? "selected" : ""
+                            }" data-play="${index}"><span>${fmtTime(clip.start)}</span><small>${fmtDuration(
+                              clip.duration
+                            )}</small></div>`
+                        )
+                        .join("")}</div>
+                    </details>
+                  </article>`;
+                })
+                .join("")
+            : `<div class="empty">No recording segments on this date.</div>`
+        }`;
     }
 
     renderPlayer() {
@@ -671,19 +960,38 @@
       if (!player) return;
       const clip = this.recordings[this.selectedClip];
       player.innerHTML = `${
-        this.loadingVideo
-          ? `<div class="video-empty"><span class="spinner"></span></div>`
-          : this.url
-            ? `<video controls playsinline ${this.resolution === "sub" ? 'autoplay' : ""} src="${esc(this.url)}"></video>`
-            : `<div class="video-empty"><div><ha-icon icon="mdi:play-circle-outline"></ha-icon><br>Select a recording or a point on the timeline</div></div>`
+        `<div class="video-shell">${
+          this.loadingVideo
+            ? `<div class="video-empty"><span class="spinner"></span></div>`
+            : this.url
+              ? `<video playsinline preload="auto" src="${esc(this.url)}"></video>`
+              : `<div class="video-empty"><div><ha-icon icon="mdi:play-circle-outline"></ha-icon><br>Select a recording, interval, or point on the timeline</div></div>`
+        }</div>`
       }
+        ${
+          clip
+            ? `<div class="scrubber">
+                <input id="playback-scrubber" type="range" min="0" max="${clip.duration}" step="0.1" value="${
+                  this.currentPosition
+                }" aria-label="Recording playback position">
+                <div class="scrubber-meta"><strong id="elapsed">${fmtDuration(
+                  this.currentPosition
+                )} / ${fmtDuration(clip.duration)}</strong><span>Recording time: <strong id="recording-time">${fmtTime(
+                  clip.start + this.currentPosition
+                )}</strong></span></div>
+                <div id="buffer-state" class="buffer-state"></div>
+              </div>`
+            : ""
+        }
         <div class="transport">
-          <button id="previous" ${this.selectedClip <= 0 ? "disabled" : ""}><ha-icon icon="mdi:skip-previous"></ha-icon>Previous</button>
-          <button id="back10"><ha-icon icon="mdi:rewind-10"></ha-icon>10 sec</button>
-          <button id="forward10"><ha-icon icon="mdi:fast-forward-10"></ha-icon>10 sec</button>
-          <button id="next" ${this.selectedClip < 0 || this.selectedClip >= this.recordings.length - 1 ? "disabled" : ""}>Next<ha-icon icon="mdi:skip-next"></ha-icon></button>
-          <label class="button">Speed <select id="speed" style="width:auto;padding:4px">
-            ${[0.5, 1, 1.5, 2].map((rate) => `<option value="${rate}" ${rate === this.playbackRate ? "selected" : ""}>${rate}×</option>`).join("")}
+          <button id="previous" title="Previous recording" ${this.selectedClip <= 0 ? "disabled" : ""}><ha-icon icon="mdi:skip-previous"></ha-icon>Previous</button>
+          <button id="back10" title="Backward 10 seconds"><ha-icon icon="mdi:rewind-10"></ha-icon>10 sec</button>
+          <button id="play-pause" ${!this.url ? "disabled" : ""}><ha-icon icon="mdi:play"></ha-icon>Play</button>
+          <button id="forward10" title="Forward 10 seconds"><ha-icon icon="mdi:fast-forward-10"></ha-icon>10 sec</button>
+          <button id="forward30" title="Forward 30 seconds"><ha-icon icon="mdi:fast-forward-30"></ha-icon>30 sec</button>
+          <button id="next" title="Next recording" ${this.selectedClip < 0 || this.selectedClip >= this.recordings.length - 1 ? "disabled" : ""}>Next<ha-icon icon="mdi:skip-next"></ha-icon></button>
+          <label class="button speed-control">Speed <select id="speed" style="width:auto;padding:4px">
+            ${this.playbackRates.map((rate) => `<option value="${rate}" ${rate === this.playbackRate ? "selected" : ""}>${rate}×</option>`).join("")}
           </select></label>
           <button id="fullscreen"><ha-icon icon="mdi:fullscreen"></ha-icon>Fullscreen</button>
           ${this.url ? `<a class="button" href="${esc(this.url)}" download><ha-icon icon="mdi:download"></ha-icon>Download</a>` : ""}
@@ -692,21 +1000,94 @@
       const video = player.querySelector("video");
       video?.addEventListener("ended", () => this.autoAdvance());
       video?.addEventListener("error", () => this.recoverPlayback());
-      if (video) video.playbackRate = this.playbackRate;
-      player.querySelector("#previous")?.addEventListener("click", () => this.play(this.selectedClip - 1));
-      player.querySelector("#next")?.addEventListener("click", () => this.play(this.selectedClip + 1));
+      video?.addEventListener("loadedmetadata", () => {
+        video.playbackRate = this.playbackRate;
+        this.updateProgress();
+        if (this.pendingAutoplay) video.play().catch(() => {});
+      });
+      video?.addEventListener("timeupdate", () => this.updateProgress());
+      video?.addEventListener("play", () => {
+        this.pendingAutoplay = true;
+        this.updateProgress();
+        this.startProgressLoop();
+      });
+      video?.addEventListener("pause", () => {
+        if (!video.ended) this.pendingAutoplay = false;
+        this.updateProgress();
+      });
+      ["waiting", "stalled"].forEach((type) => video?.addEventListener(type, () => this.setBuffering(true)));
+      ["playing", "canplay"].forEach((type) =>
+        video?.addEventListener(type, () => {
+          this.setBuffering(false);
+          if (
+            this.message.startsWith("Opening the NVR") ||
+            this.message.startsWith("Playback failed after refreshing")
+          ) {
+            this.message = "";
+            this.renderPlayerMessage();
+          }
+        })
+      );
+      if (video) {
+        video.playbackRate = this.playbackRate;
+        if (this.pendingAutoplay) video.play().catch(() => {});
+      }
+      player.querySelector("#previous")?.addEventListener("click", () => this.play(this.selectedClip - 1, "", false, 0, true));
+      player.querySelector("#next")?.addEventListener("click", () => this.play(this.selectedClip + 1, "", false, 0, true));
       player.querySelector("#back10")?.addEventListener("click", () => this.skip(-10));
       player.querySelector("#forward10")?.addEventListener("click", () => this.skip(10));
+      player.querySelector("#forward30")?.addEventListener("click", () => this.skip(30));
+      player.querySelector("#play-pause")?.addEventListener("click", async () => {
+        if (!video) return;
+        if (video.paused) await video.play().catch(() => {});
+        else video.pause();
+        this.updateProgress();
+      });
       player.querySelector("#fullscreen")?.addEventListener("click", () => video?.requestFullscreen?.());
       player.querySelector("#speed")?.addEventListener("change", (event) => {
-        this.playbackRate = Number(event.target.value);
-        if (video) video.playbackRate = this.playbackRate;
+        const requested = Number(event.target.value);
+        if (!this.playbackRates.includes(requested) || !video) return;
+        try {
+          video.playbackRate = requested;
+          if (video.playbackRate !== requested) throw new Error("rate rejected");
+          this.playbackRate = requested;
+          this.message = "";
+          this.setBuffering(false);
+          this.renderPlayerMessage();
+        } catch {
+          event.target.value = String(this.playbackRate);
+          this.message = `${requested}× playback is not supported by this browser.`;
+          this.renderPlayerMessage();
+        }
       });
+      const scrubber = player.querySelector("#playback-scrubber");
+      const commitScrub = () => {
+        if (!scrubber || !this.scrubberDragging) return;
+        this.scrubberDragging = false;
+        this.seekClipPosition(this.selectedClip, Number(scrubber.value));
+      };
+      scrubber?.addEventListener("pointerdown", () => {
+        this.scrubberDragging = true;
+      });
+      scrubber?.addEventListener("input", () => {
+        this.scrubberDragging = true;
+        this.updateProgress(Number(scrubber.value));
+      });
+      scrubber?.addEventListener("change", commitScrub);
+      scrubber?.addEventListener("pointerup", commitScrub);
+      scrubber?.addEventListener("pointercancel", () => {
+        this.scrubberDragging = false;
+        this.updateProgress();
+      });
+      this.updateProgress();
     }
 
     renderPlayerMessage() {
       const message = this.shadowRoot?.querySelector("#player-message");
-      if (message) message.textContent = this.message;
+      const clip = this.recordings[this.selectedClip];
+      if (message) {
+        message.textContent = `${this.message}${clip ? ` · ${fmtTime(clip.start)}–${fmtTime(clip.end)}` : ""}`;
+      }
     }
 
     eventsTemplate() {
@@ -754,6 +1135,37 @@
       </section></details>`;
     }
 
+    bindRecordingList() {
+      const list = this.shadowRoot.querySelector(".recording-list");
+      list?.querySelectorAll("[data-group-size]").forEach((button) =>
+        button.addEventListener("click", (event) => {
+          event.stopPropagation();
+          this.groupSize = Number(button.dataset.groupSize);
+          list.innerHTML = this.recordingListTemplate();
+          this.bindRecordingList();
+          this.updateSelectedGroup();
+        })
+      );
+      list?.querySelectorAll("[data-group-play]").forEach((node) =>
+        node.addEventListener("click", (event) => {
+          if (event.target.closest(".group-details")) return;
+          this.play(
+            Number(node.dataset.groupPlay),
+            "",
+            false,
+            Number(node.dataset.groupOffset) || 0,
+            true
+          );
+        })
+      );
+      list?.querySelectorAll("[data-play]").forEach((node) =>
+        node.addEventListener("click", (event) => {
+          event.stopPropagation();
+          this.play(Number(node.dataset.play), "", false, 0, true);
+        })
+      );
+    }
+
     bind() {
       this.shadowRoot.querySelector("#camera-select")?.addEventListener("change", (event) => this.selectCamera(Number(event.target.value)));
       this.shadowRoot.querySelector("#resolution-select")?.addEventListener("change", (event) => this.selectResolution(event.target.value));
@@ -768,9 +1180,7 @@
         await this.discover();
       });
       this.shadowRoot.querySelector("#timeline")?.addEventListener("click", (event) => this.seekTimeline(event));
-      this.shadowRoot.querySelectorAll("[data-play]").forEach((node) =>
-        node.addEventListener("click", () => this.play(Number(node.dataset.play)))
-      );
+      this.bindRecordingList();
       this.shadowRoot.querySelectorAll("[data-event]").forEach((node) =>
         node.addEventListener("click", () => {
           const clip = this.events.find((entry) => entry.id === node.dataset.event);
@@ -786,7 +1196,9 @@
         const requested = Number(params.get("time"));
         if (Number.isFinite(requested) && requested >= 0) {
           const index = this.recordings.findIndex((clip) => requested >= clip.start && requested < clip.end);
-          if (index >= 0) this.play(index);
+          if (index >= 0) {
+            this.play(index, "", false, requested - this.recordings[index].start, true);
+          }
         }
       }
     }

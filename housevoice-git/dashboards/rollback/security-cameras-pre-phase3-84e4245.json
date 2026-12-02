@@ -1,0 +1,40 @@
+{
+  "views": [
+    {
+      "title": "Live",
+      "path": "live",
+      "icon": "mdi:view-grid-outline",
+      "type": "panel",
+      "cards": [
+        {
+          "type": "custom:housevoice-security-cameras",
+          "mode": "live"
+        }
+      ]
+    },
+    {
+      "title": "Playback",
+      "path": "playback",
+      "icon": "mdi:play-box-multiple-outline",
+      "type": "panel",
+      "cards": [
+        {
+          "type": "custom:housevoice-security-cameras",
+          "mode": "playback"
+        }
+      ]
+    },
+    {
+      "title": "Events",
+      "path": "events",
+      "icon": "mdi:motion-sensor",
+      "type": "panel",
+      "cards": [
+        {
+          "type": "custom:housevoice-security-cameras",
+          "mode": "events"
+        }
+      ]
+    }
+  ]
+}
