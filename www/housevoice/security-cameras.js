@@ -1,3 +1,5 @@
+import { reviewMethods, REVIEW_STYLES } from "./security-review.js?v=3";
+
 (() => {
   const TAG = "housevoice-security-cameras";
   const ROOT = "media-source://reolink";
@@ -97,6 +99,7 @@
       this.mode = this.config.mode;
       this.resolution = "sub";
       this.cache = new Map();
+      this.initReview();
       this.cameras = [...this.config.cameras];
       this.recordings = [];
       this.events = [];
@@ -145,11 +148,26 @@
     }
 
     connectedCallback() {
-      document.addEventListener("visibilitychange", (this.visibilityHandler = () => this.updateStreams()));
+      document.addEventListener("visibilitychange", (this.visibilityHandler = () => {
+        this.updateStreams();
+        if (!document.hidden) return;
+        if (this.mode === "playback") {
+          this.syncResume = this.reviewPosition();
+          this.sync?.stop();
+          this.sync = null;
+          this.syncCount = 1;
+          this.stopVideo();
+          this.renderBody();
+        }
+        this.shadowRoot.querySelector("dialog[open]:not(.review-dialog)")?.close();
+      }));
+      this.addEventListener("keydown", (this.reviewKeyHandler = (event) => this.reviewKey(event)));
     }
 
     disconnectedCallback() {
       document.removeEventListener("visibilitychange", this.visibilityHandler);
+      this.removeEventListener("keydown", this.reviewKeyHandler);
+      this.clearReview();
       this.releaseStreams();
       this.stopVideo();
     }
@@ -162,13 +180,26 @@
       const key = id || ROOT;
       const cached = this.cache.get(key);
       if (!force && cached && Date.now() - cached.at < CACHE_TTL) return cached.value;
-      const value = await this._hass.callWS({
+      if (this.browsePending.has(key)) return this.browsePending.get(key);
+      const pending = this._hass.callWS({
         type: "media_source/browse_media",
         media_content_id: key,
+      }).then((value) => {
+        this.cache.set(key, { at: Date.now(), value });
+        if (this.cache.size > 24) this.cache.delete(this.cache.keys().next().value);
+        return value;
+      }).finally(() => {
+        this.browsePending.delete(key);
       });
-      this.cache.set(key, { at: Date.now(), value });
-      if (this.cache.size > 24) this.cache.delete(this.cache.keys().next().value);
-      return value;
+      this.browsePending.set(key, pending);
+      return pending;
+    }
+
+    mediaId(item) { return mediaId(item); }
+
+    deepLinkTime() {
+      const value = this.requested.get("time");
+      return value !== null && /^\d+$/.test(value) && Number(value) < 86400 ? Number(value) : null;
     }
 
     async discover() {
@@ -224,8 +255,8 @@
       return children(await this.browse(camera.media));
     }
 
-    async resolutionNode(stream = this.resolution) {
-      const resolutions = await this.cameraResolutions();
+    async resolutionNode(stream = this.resolution, camera = this.cameras[this.selectedCamera]) {
+      const resolutions = await this.cameraResolutions(camera);
       return (
         resolutions.find((item) => String(item.identifier || "").endsWith(`|${stream}`)) ||
         resolutions.find((item) => item.title?.toLowerCase().includes(stream === "main" ? "high" : "low"))
@@ -233,23 +264,34 @@
     }
 
     async loadDates() {
+      const generation = ++this.dayGeneration;
       this.loading = true;
       this.message = "";
+      this.recordings = [];
+      this.eventFolders = [];
       this.renderBody();
       try {
         const resolution = await this.resolutionNode();
+        if (generation !== this.dayGeneration) return;
         const dateRoot = await this.browse(mediaId(resolution));
+        if (generation !== this.dayGeneration) return;
         this.dateItems = children(dateRoot).sort(
           (a, b) => this.dateValue(b.title) - this.dateValue(a.title)
         );
         if (!this.selectedDate) this.selectedDate = this.today();
         await this.loadDay();
       } catch (error) {
-        this.fail(error);
+        if (generation === this.dayGeneration) this.fail(error);
       }
     }
 
     async loadDay() {
+      const generation = ++this.dayGeneration;
+      this.markerEpoch++;
+      this.recordings = [];
+      this.eventFolders = [];
+      this.sync?.stop();
+      this.sync = null;
       if (!this.selectedDate) {
         this.recordings = [];
         this.events = [];
@@ -273,6 +315,7 @@
           return;
         }
         const day = await this.browse(mediaId(item), true);
+        if (generation !== this.dayGeneration) return;
         const all = children(day);
         this.eventFolders = all.filter((entry) => entry.can_expand && !entry.can_play);
         const clips = all.filter((entry) => entry.can_play).map((entry) => this.toClip(entry));
@@ -285,11 +328,12 @@
         });
         this.recordings.sort((a, b) => a.start - b.start);
         this.selectedClip = Math.min(this.selectedClip, this.recordings.length - 1);
-        if (this.mode === "events") await this.loadEvents();
+        if (this.mode === "events") await this.loadEvents(generation);
+        if (generation !== this.dayGeneration) return;
         this.loading = false;
         this.renderBody();
       } catch (error) {
-        this.fail(error);
+        if (generation === this.dayGeneration) this.fail(error);
       }
     }
 
@@ -334,6 +378,7 @@
     }
 
     selectedGroupStart() {
+      if (this.sync) return Math.floor(this.sync.position / this.groupSize) * this.groupSize;
       const clip = this.recordings[this.selectedClip];
       return clip ? Math.floor(clip.start / this.groupSize) * this.groupSize : -1;
     }
@@ -378,7 +423,7 @@
     currentDaySeconds() {
       const parts = new Intl.DateTimeFormat("en-US", {
         timeZone: this._hass?.config?.time_zone || "UTC",
-        hour12: false,
+        hourCycle: "h23",
         hour: "2-digit",
         minute: "2-digit",
         second: "2-digit",
@@ -387,7 +432,7 @@
       return Number(values.hour) * 3600 + Number(values.minute) * 60 + Number(values.second);
     }
 
-    async loadEvents() {
+    async loadEvents(generation) {
       const groups = await Promise.all(
         this.eventFolders.map(async (folder) => {
           const event = String(folder.title || "").replaceAll(" ", "_");
@@ -397,6 +442,7 @@
             .map((entry) => this.toClip(entry, event));
         })
       );
+      if (generation !== this.dayGeneration) return;
       const seen = new Set();
       this.events = groups
         .flat()
@@ -412,6 +458,9 @@
     async selectCamera(index) {
       if (index === this.selectedCamera) return;
       this.stopVideo();
+      this.syncResume = this.sync?.position;
+      this.sync?.stop();
+      this.sync = null;
       this.selectedCamera = index;
       this.selectedClip = -1;
       this.mediaOffset = 0;
@@ -433,6 +482,8 @@
 
     async selectDate(value) {
       this.stopVideo();
+      this.syncResume = this.sync?.position;
+      this.message = "";
       this.selectedDate = value;
       this.selectedClip = -1;
       this.mediaOffset = 0;
@@ -445,6 +496,14 @@
         ? this.events.find((clip) => clip.id === eventId)
         : this.recordings[index];
       if (!source) return;
+      if (this.sync && !preserveRetry) {
+        this.jumpTimeline(source.start + offset);
+        return;
+      }
+      const activeElement = this.shadowRoot.activeElement;
+      if (activeElement?.matches("#player video")) this.keyboardPlayback = true;
+      this.stopVideo();
+      const generation = this.mediaGeneration;
       this.selectedClip = this.recordings.findIndex((clip) => clip.id === source.id);
       if (this.selectedClip < 0) {
         const nearest = this.recordings.findIndex(
@@ -464,17 +523,17 @@
           type: "media_source/resolve_media",
           media_content_id: this.sourceAtOffset(selected, this.mediaOffset),
         });
+        if (generation !== this.mediaGeneration || !this.isConnected || document.hidden) return;
         this.url = this._hass.hassUrl(resolved.url);
         this.urlResolvedAt = Date.now();
         if (!preserveRetry) this.retryFreshUrl = true;
         this.loadingVideo = false;
         this.renderPlayer();
-        const video = this.shadowRoot.querySelector("video");
-        if (video && shouldPlay) await video.play().catch(() => {});
         this.updateSelectedGroup();
       } catch (error) {
+        if (generation !== this.mediaGeneration) return;
         this.loadingVideo = false;
-        this.message = `Playback could not be opened: ${error.message || error}`;
+        this.message = "Playback could not be opened. Check the NVR connection and try again.";
         this.renderPlayer();
       }
     }
@@ -489,11 +548,12 @@
           return;
         }
         if (this.resolution === "main") {
-          const wantedStart = this.recordings[this.selectedClip]?.start || 0;
+          const wantedStart = (this.recordings[this.selectedClip]?.start || 0) + this.currentPosition;
+          const shouldPlay = this.pendingAutoplay;
           this.message = "High-resolution playback is not supported here. Loading low resolution.";
           await this.selectResolution("sub");
-          const index = this.recordings.findIndex((clip) => clip.start >= wantedStart);
-          if (index >= 0) await this.play(index, "", false, 0, this.pendingAutoplay);
+          const index = this.recordings.findIndex((clip) => clip.end > wantedStart);
+          if (index >= 0) await this.play(index, "", false, Math.max(0, wantedStart - this.recordings[index].start), shouldPlay);
           return;
         }
         this.message = "Playback failed after refreshing the temporary URL.";
@@ -503,27 +563,8 @@
       }
     }
 
-    seekTimeline(event) {
-      const rect = event.currentTarget.getBoundingClientRect();
-      const seconds = Math.round(((event.clientX - rect.left) / rect.width) * 86400);
-      const index = this.recordings.findIndex((clip) => seconds >= clip.start && seconds < clip.end);
-      if (index < 0) {
-        this.message = `No recording covers ${fmtTime(seconds)}.`;
-        this.renderPlayerMessage();
-        return;
-      }
-      this.play(index, "", false, seconds - this.recordings[index].start, true);
-    }
-
     seekClock(value) {
-      const seconds = clockSeconds(`${value}:00`);
-      const index = this.recordings.findIndex((clip) => seconds >= clip.start && seconds < clip.end);
-      if (index < 0) {
-        this.message = `No recording covers ${fmtTime(seconds)}.`;
-        this.renderPlayerMessage();
-        return;
-      }
-      this.play(index, "", false, seconds - this.recordings[index].start, true);
+      if (value) this.jumpTimeline(clockSeconds(`${value}:00`));
     }
 
     async skip(seconds) {
@@ -600,9 +641,12 @@
     }
 
     stopVideo() {
+      this.mediaGeneration++;
+      this.loadingVideo = false;
+      this.scrubberDragging = false;
       cancelAnimationFrame(this.positionFrame);
       this.positionFrame = 0;
-      const video = this.shadowRoot?.querySelector("video");
+      const video = this.shadowRoot?.querySelector("#player video");
       if (video) {
         video.pause();
         video.removeAttribute("src");
@@ -627,19 +671,16 @@
       const elapsed = this.shadowRoot.querySelector("#elapsed");
       const recordingTime = this.shadowRoot.querySelector("#recording-time");
       const playPause = this.shadowRoot.querySelector("#play-pause");
-      const positionLine = this.shadowRoot.querySelector("#timeline-position");
       if (range && !this.scrubberDragging) range.value = String(position);
       if (elapsed) elapsed.textContent = `${fmtDuration(position)} / ${fmtDuration(clip.duration)}`;
       if (recordingTime) recordingTime.textContent = fmtTime(clip.start + position);
-      if (playPause && video) {
+      if (playPause && video && playPause.dataset.paused !== String(video.paused)) {
+        playPause.dataset.paused = String(video.paused);
         playPause.innerHTML = `<ha-icon icon="mdi:${video.paused ? "play" : "pause"}"></ha-icon>${
           video.paused ? "Play" : "Pause"
         }`;
       }
-      if (positionLine) {
-        positionLine.style.left = `${((clip.start + position) / 86400) * 100}%`;
-        positionLine.hidden = false;
-      }
+      this.markTimelinePosition(clip.start + position);
     }
 
     startProgressLoop() {
@@ -718,6 +759,19 @@
         node.classList.toggle("good", ["on", "idle", "streaming"].includes(state?.state));
         node.classList.toggle("bad", !state || ["off", "unavailable", "unknown"].includes(state.state));
       });
+      const state = this._hass.states[this.config.nvrRecord]?.state;
+      const online = this.shadowRoot.querySelector("[data-nvr-online]");
+      const warning = this.shadowRoot.querySelector("[data-recording-warning]");
+      if (online) online.textContent = ["on", "off"].includes(state) ? "Online" : "Unreachable or unavailable";
+      if (warning) {
+        const off = this.cameras.filter((camera) => this._hass.states[camera.record]?.state === "off");
+        const text = [
+          state === "off" ? "Global recording is off; check the NVR if this is unexpected." : "",
+          !["on", "off"].includes(state) ? "Check power/network and the Reolink integration; NVR state is unavailable." : "",
+          off.length ? `Recording is off for ${off.map(({ name }) => name).join(", ")}; check those channels.` : "",
+        ].filter(Boolean).join(" ");
+        if (warning.textContent !== text) warning.textContent = text;
+      }
     }
 
     fail(error) {
@@ -785,6 +839,12 @@
             nav{width:100%}nav a{flex:1;justify-content:center;padding:9px 5px}.playback{grid-template-columns:1fr}.recording-list{max-height:360px}
             .transport{display:grid;grid-template-columns:repeat(3,1fr)}.transport button,.transport .button{padding:9px 6px}.transport .speed-control{grid-column:span 2}
             .camera-grid{grid-template-columns:1fr}.health{grid-template-columns:1fr 1fr}.event{grid-template-columns:38px 1fr}.event button{grid-column:1/-1}}
+          .video-shell:fullscreen{width:100vw;height:100vh;aspect-ratio:auto;position:relative}
+          .video-shell:fullscreen button{position:absolute;bottom:12px;right:12px}
+          .video-shell:not(:fullscreen) button{display:none}
+          .playback>section{min-width:0}
+          .top .brand{min-width:0;flex-wrap:wrap}
+          ${REVIEW_STYLES}
         </style>
         <ha-card>
           <header class="top">
@@ -872,33 +932,12 @@
       if (!this.cameras.length) return `<div class="empty panel">No replay-capable NVR cameras were discovered.</div>`;
       const groups = this.groupedRecordings();
       const selectedGroup = this.selectedGroupStart();
-      const today = this.today();
-      const futureStart =
-        this.selectedDate > today ? 0 : this.selectedDate === today ? this.currentDaySeconds() : 86400;
       return `${this.selectorsTemplate()}
         <div class="playback">
           <section>
+            ${this.reviewTools()}
             <div class="panel player" id="player"></div>
-            <div class="panel timeline-wrap">
-              <div class="timeline" id="timeline" role="slider" aria-label="24-hour recording timeline">
-                ${
-                  futureStart < 86400
-                    ? `<i class="timeline-future" style="left:${(futureStart / 86400) * 100}%;right:0"></i>`
-                    : ""
-                }
-                ${this.recordings
-                 .map(
-                   (clip) =>
-                     `<i class="coverage" style="left:${(clip.start / 86400) * 100}%;width:${Math.max(
-                      0.08,
-                      (clip.duration / 86400) * 100
-                     )}%"></i>`
-                 )
-                 .join("")}
-                <i id="timeline-position" class="timeline-position" hidden></i>
-              </div>
-              <div class="ticks"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></div>
-            </div>
+            <div class="panel timeline-wrap">${this.timelineTemplate()}</div>
           </section>
           <aside class="panel recording-list">${this.recordingListTemplate(groups, selectedGroup)}</aside>
         </div>${this.healthTemplate()}`;
@@ -964,7 +1003,7 @@
           this.loadingVideo
             ? `<div class="video-empty"><span class="spinner"></span></div>`
             : this.url
-              ? `<video playsinline preload="auto" src="${esc(this.url)}"></video>`
+              ? `<video tabindex="0" aria-label="Recording player" playsinline preload="auto" src="${esc(this.url)}"></video><button id="snapshot-full">Snapshot</button>`
               : `<div class="video-empty"><div><ha-icon icon="mdi:play-circle-outline"></ha-icon><br>Select a recording, interval, or point on the timeline</div></div>`
         }</div>`
       }
@@ -994,12 +1033,23 @@
             ${this.playbackRates.map((rate) => `<option value="${rate}" ${rate === this.playbackRate ? "selected" : ""}>${rate}×</option>`).join("")}
           </select></label>
           <button id="fullscreen"><ha-icon icon="mdi:fullscreen"></ha-icon>Fullscreen</button>
-          ${this.url ? `<a class="button" href="${esc(this.url)}" download><ha-icon icon="mdi:download"></ha-icon>Download</a>` : ""}
+          <button id="snapshot" ${this.url ? "" : "disabled"}><ha-icon icon="mdi:camera"></ha-icon>Snapshot</button>
+          ${this.url ? `<button id="download-current"><ha-icon icon="mdi:download"></ha-icon>Download</button>` : ""}
         </div>
         <div class="message" id="player-message">${esc(this.message)}${clip ? ` · ${fmtTime(clip.start)}–${fmtTime(clip.end)}` : ""}</div>`;
       const video = player.querySelector("video");
-      video?.addEventListener("ended", () => this.autoAdvance());
-      video?.addEventListener("error", () => this.recoverPlayback());
+      const generation = this.mediaGeneration;
+      const active = () => generation === this.mediaGeneration && video?.isConnected;
+      if (video) {
+        video.muted = this.playMuted;
+        video.onclick = () => video.focus({ preventScroll: true });
+        if (this.keyboardPlayback) {
+          this.keyboardPlayback = false;
+          video.focus({ preventScroll: true });
+        }
+      }
+      video?.addEventListener("ended", () => { if (active()) this.autoAdvance(); });
+      video?.addEventListener("error", () => { if (active()) this.recoverPlayback(); });
       video?.addEventListener("loadedmetadata", () => {
         video.playbackRate = this.playbackRate;
         this.updateProgress();
@@ -1012,6 +1062,7 @@
         this.startProgressLoop();
       });
       video?.addEventListener("pause", () => {
+        if (!active()) return;
         if (!video.ended) this.pendingAutoplay = false;
         this.updateProgress();
       });
@@ -1043,7 +1094,12 @@
         else video.pause();
         this.updateProgress();
       });
-      player.querySelector("#fullscreen")?.addEventListener("click", () => video?.requestFullscreen?.());
+      player.querySelector("#fullscreen")?.addEventListener("click", () => this.fullscreenVideo(video));
+      for (const button of player.querySelectorAll("#snapshot, #snapshot-full")) {
+        button.onclick = () => this.snapshotPlayback(video);
+      }
+      const download = player.querySelector("#download-current");
+      if (download) download.onclick = () => this.downloadCurrent();
       player.querySelector("#speed")?.addEventListener("change", (event) => {
         const requested = Number(event.target.value);
         if (!this.playbackRates.includes(requested) || !video) return;
@@ -1121,9 +1177,9 @@
           ? `${hdd.state} ${hdd.attributes.unit_of_measurement}`
           : fmtBytes(hdd.state)
         : "Unavailable";
-      const hddWarning = Number(hdd?.state) >= 90;
       return `<details class="system"><summary>System status & diagnostics</summary><section class="health">
-        <div class="health-item"><small>NVR connectivity & recording</small><span data-state="${esc(this.config.nvrRecord)}">Checking</span></div>
+        <div class="health-item"><small>NVR connectivity (from recording switch)</small><span data-nvr-online>Checking</span></div>
+        <div class="health-item"><small>Global recording setting</small><span data-state="${esc(this.config.nvrRecord)}">Checking</span></div>
         ${this.cameras
           .map(
             (camera) =>
@@ -1131,8 +1187,10 @@
                ${camera.record ? `<div class="health-item"><small>${esc(camera.name)} recording</small><span data-state="${esc(camera.record)}">Checking</span></div>` : ""}`
           )
           .join("")}
-        <div class="health-item"><small>NVR HDD storage used</small><span class="${hddWarning ? "warning" : ""}">${esc(hddValue)}</span></div>
-      </section></details>`;
+        <div class="health-item"><small>NVR HDD utilization</small><span>${esc(hddValue)}</span></div>
+        <div class="health-item"><small>Disk health / capacity / free or used bytes / overwrite</small>Not exposed by Home Assistant</div>
+      </section><div data-recording-warning class="timeline-note warning"></div>
+      <div class="retention"></div><button id="doorbell-test">Test doorbell preview here</button></details>`;
     }
 
     bindRecordingList() {
@@ -1176,11 +1234,15 @@
         this.renderBody();
       });
       this.shadowRoot.querySelector("#refresh")?.addEventListener("click", async () => {
+        this.stopVideo();
+        this.sync?.stop();
+        this.sync = null;
         this.cache.clear();
+        this.markerDataKey = null;
         await this.discover();
       });
-      this.shadowRoot.querySelector("#timeline")?.addEventListener("click", (event) => this.seekTimeline(event));
       this.bindRecordingList();
+      this.bindRetention();
       this.shadowRoot.querySelectorAll("[data-event]").forEach((node) =>
         node.addEventListener("click", () => {
           const clip = this.events.find((entry) => entry.id === node.dataset.event);
@@ -1192,9 +1254,10 @@
       );
       if (this.mode === "playback") {
         this.renderPlayer();
-        const params = new URLSearchParams(location.search);
-        const requested = Number(params.get("time"));
-        if (Number.isFinite(requested) && requested >= 0) {
+        this.bindReview();
+        const requested = this.deepLinkTime();
+        if (requested !== null && !this.deepLinkOpened && this.recordings.length && !this.loading && this.syncCount === 1) {
+          this.deepLinkOpened = true;
           const index = this.recordings.findIndex((clip) => requested >= clip.start && requested < clip.end);
           if (index >= 0) {
             this.play(index, "", false, requested - this.recordings[index].start, true);
@@ -1219,12 +1282,23 @@
       stream.controls = true;
       stream.muted = true;
       close.onclick = () => dialog.close();
-      dialog.onclose = () => dialog.remove();
-      dialog.append(close, stream);
+      const snapshot = Object.assign(document.createElement("button"), { textContent: "Snapshot" });
+      snapshot.style.cssText = "position:absolute;z-index:2;left:12px;top:12px;padding:9px";
+      const status = document.createElement("p");
+      status.setAttribute("role", "status");
+      snapshot.onclick = async () => {
+        snapshot.disabled = true;
+        try { await this.snapshotLive(camera); status.textContent = "Snapshot downloaded."; }
+        catch { status.textContent = "The Home Assistant camera image is unavailable. Try again."; }
+        finally { snapshot.disabled = false; }
+      };
+      dialog.onclose = () => { stream.remove(); dialog.remove(); };
+      dialog.append(close, snapshot, stream, status);
       this.shadowRoot.append(dialog);
       dialog.showModal();
     }
   }
 
+  Object.assign(HouseVoiceSecurityCameras.prototype, reviewMethods(esc, fmtTime, fmtDuration));
   if (!customElements.get(TAG)) customElements.define(TAG, HouseVoiceSecurityCameras);
 })();

@@ -1,4 +1,4 @@
-import("./security-cameras.js?v=9");
+import("./security-cameras.js?v=14");
 
 class HouseVoiceLightControl extends HTMLElement {
   setConfig(config) {

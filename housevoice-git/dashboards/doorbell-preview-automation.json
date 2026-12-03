@@ -1,0 +1,21 @@
+{
+  "id": "housevoice_doorbell_preview",
+  "alias": "HouseVoice Doorbell Preview",
+  "description": "Local display-only signal. Disabled by default; individual screens opt in separately.",
+  "initial_state": false,
+  "mode": "single",
+  "triggers": [
+    {
+      "trigger": "state",
+      "entity_id": "binary_sensor.front_door_visitor_2",
+      "from": "off",
+      "to": "on"
+    }
+  ],
+  "conditions": [],
+  "actions": [
+    {
+      "event": "housevoice_doorbell_preview_requested"
+    }
+  ]
+}
