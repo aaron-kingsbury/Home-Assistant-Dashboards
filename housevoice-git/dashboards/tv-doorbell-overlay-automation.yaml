@@ -1,0 +1,38 @@
+id: "housevoice_tv_doorbell_overlay"
+alias: "HouseVoice TV Doorbell Overlay"
+description: "Wake the living-room Philips and display a muted PiPup overlay over the current input, without controlling Roku. Disable in TV Control Center."
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.front_door_visitor_2
+    from: "off"
+    to: "on"
+conditions: []
+actions:
+  - if:
+      - condition: state
+        entity_id: remote.living_room_philips_4k_tv
+        state: "off"
+    then:
+      - action: script.housevoice_tv_power_on
+  - wait_template: >-
+      {{ is_state('remote.living_room_philips_4k_tv', 'on')
+         and is_state('binary_sensor.living_room_philips_pipup_connectivity', 'on')
+         and is_state('binary_sensor.living_room_philips_pipup_screen', 'on') }}
+    timeout: "00:00:40"
+    continue_on_timeout: false
+  - action: pipup.show
+    target:
+      entity_id: binary_sensor.living_room_philips_pipup_popup
+    data:
+      title: "Front Door"
+      message: "Doorbell rang"
+      camera_entity: camera.front_door_fluent_2
+      camera_mode: stream
+      popup_id: "housevoice_tv_doorbell"
+      duration: 30
+      position: top_right
+      media_width: 480
+      muted: true
+      sound: ""
+      dismiss_screensaver: false

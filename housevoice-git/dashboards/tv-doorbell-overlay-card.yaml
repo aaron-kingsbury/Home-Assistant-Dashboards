@@ -1,0 +1,7 @@
+# Add to control-panels / tv-control / Living Room TV, after the power buttons.
+type: entities
+show_header_toggle: false
+entities:
+  - entity: automation.housevoice_tv_doorbell_overlay
+    name: "Doorbell preview & TV wake"
+    icon: mdi:doorbell-video
