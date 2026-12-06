@@ -7,22 +7,32 @@ the HouseVoice mark links back to Home Assistant.
 
 ## Install on iPhone
 
-Remove the old Garage Remote bookmark from the iPhone Home Screen. In
-**Safari**, open the [Garage Remote install page](https://housevoice.duckdns.org/local/housevoice/garage-remote-app/index.html).
+Remove the old Garage Remote icon from the iPhone Home Screen. In
+**Safari**, open the [Garage Remote install page](https://housevoice.duckdns.org/local/housevoice/garage-remote-app/index.html?v=2).
 Tap **Share → Add to Home Screen**, keep **Open as Web App** enabled if offered,
 then tap **Add**. Open the new **Garage Remote** icon and sign in as a Home
 Assistant administrator if the installed app starts with a separate session.
 The icon opens the dashboard; it does not operate the door.
 
+Check that the first launch finishes on **Garage Remote**, not Overview, and
+that neither Safari's address bar nor Home Assistant's sidebar is present.
+Close the web app from the iPhone app switcher and tap the Home Screen icon
+again. Then leave it in the background and reopen it once more. These are physical
+iPhone acceptance checks, not covered by the browser simulation.
+
 The install page has its own Apple touch icon and manifest under
 `www/housevoice/garage-remote-app/`. The manifest gives Garage Remote a separate
-app ID and starts at `/garage-remote/home?kiosk`. Its same-origin `/` scope
-covers both the `/local/` install page and Home Assistant's login and dashboard
-routes. If an older iPhone opens the install page in standalone mode instead,
-the page sends it to the same dashboard. In a normal Safari tab it stays on
-the instructions. The Home Assistant manifest, icons, and authentication are
-unchanged. The `/local/` assets contain no private data, and the dashboard
-still requires administrator sign-in.
+app ID and starts at `/local/housevoice/garage-remote-app/index.html?launch=2`.
+That page replaces itself with `/garage-remote/home?kiosk`; it also sends
+standalone launches of the saved install URL there if iOS ignores the manifest
+start URL. A normal visit to the install URL stays on the instructions. The
+same-origin `/` scope covers the installer, dashboard and normal Home Assistant
+login. The dashboard itself handles sign-in and its return URL; it does not
+redirect back to the installer. The versioned install and manifest URLs avoid
+reusing the previous cached launch settings when reinstalling. The Home
+Assistant manifest, icons, and authentication are unchanged. The `/local/`
+assets contain no private data, and the dashboard still requires administrator
+sign-in.
 
 Add the icon from the install page, not from the dashboard URL: the dashboard
 itself still advertises the standard Home Assistant icon. The full-bleed PNG

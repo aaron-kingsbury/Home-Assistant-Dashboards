@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Garage Remote">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="manifest" href="manifest.webmanifest?v=2">
   <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
   <link rel="icon" type="image/svg+xml" href="garage-remote.svg">
   <title>Garage Remote</title>
@@ -42,9 +42,10 @@
     <p class="note">Home Assistant may ask you to sign in.</p>
   </main>
   <script>
-    // Older iOS versions may start at the bookmarked page instead of the manifest URL.
-    // Normal Safari stays on the install instructions.
-    if (navigator.standalone === true || matchMedia("(display-mode: standalone)").matches) {
+    // The manifest launch URL works even if standalone mode isn't reported.
+    // If iOS opens the saved install URL instead, standalone mode is the fallback.
+    const launch = new URLSearchParams(location.search).get("launch") === "2";
+    if (launch || navigator.standalone === true || matchMedia("(display-mode: standalone)").matches) {
       location.replace(document.getElementById("open-garage").href);
     }
   </script>
