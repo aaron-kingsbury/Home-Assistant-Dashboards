@@ -7,11 +7,27 @@ the HouseVoice mark links back to Home Assistant.
 
 ## Install on iPhone
 
-Open the dashboard URL in **Safari** as a Home Assistant administrator. Tap
-**Share → Add to Home Screen**, keep **Open as Web App** enabled if offered, then
-tap **Add**. Sign in again if iOS opens the web app with a separate session.
-The icon opens a page; it does not fire a shortcut or relay. Use your existing
-secure Home Assistant address when away from home.
+Remove the old Garage Remote bookmark from the iPhone Home Screen. In
+**Safari**, open the [Garage Remote install page](https://housevoice.duckdns.org/local/housevoice/garage-remote-app/index.html).
+Tap **Share → Add to Home Screen**, keep **Open as Web App** enabled if offered,
+then tap **Add**. Open the new **Garage Remote** icon and sign in as a Home
+Assistant administrator if the installed app starts with a separate session.
+The icon opens the dashboard; it does not operate the door.
+
+The install page has its own Apple touch icon and manifest under
+`www/housevoice/garage-remote-app/`. The manifest gives Garage Remote a separate
+app ID and starts at `/garage-remote/home?kiosk`. Its same-origin `/` scope
+covers both the `/local/` install page and Home Assistant's login and dashboard
+routes. If an older iPhone opens the install page in standalone mode instead,
+the page sends it to the same dashboard. In a normal Safari tab it stays on
+the instructions. The Home Assistant manifest, icons, and authentication are
+unchanged. The `/local/` assets contain no private data, and the dashboard
+still requires administrator sign-in.
+
+Add the icon from the install page, not from the dashboard URL: the dashboard
+itself still advertises the standard Home Assistant icon. The full-bleed PNG
+artwork comes directly from `garage-remote.svg`; iOS applies its own corner
+mask. There is no service worker or offline control.
 
 ## Safety and data sources
 
