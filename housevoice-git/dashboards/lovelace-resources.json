@@ -3,6 +3,10 @@
     {
       "type": "module",
       "url": "/local/housevoice/housevoice-light-control.js?v=19"
+    },
+    {
+      "type": "module",
+      "url": "/local/housevoice/garage-remote.js?v=1"
     }
   ]
 }

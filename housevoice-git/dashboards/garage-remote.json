@@ -1,0 +1,22 @@
+{
+  "kiosk_mode": {
+    "mobile_settings": {
+      "custom_width": 839,
+      "hide_header": true
+    }
+  },
+  "views": [
+    {
+      "title": "Garage Remote",
+      "path": "home",
+      "icon": "mdi:garage-variant",
+      "type": "panel",
+      "cards": [
+        {
+          "type": "custom:housevoice-garage-remote",
+          "contact_validated": false
+        }
+      ]
+    }
+  ]
+}
