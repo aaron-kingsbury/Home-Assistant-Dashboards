@@ -1,0 +1,14 @@
+{
+  "id": "/local/housevoice/garage-remote-ios/",
+  "name": "Garage Remote",
+  "short_name": "Garage Remote",
+  "start_url": "/local/housevoice/garage-remote-ios/launch.html?entry=app",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#10283d",
+  "background_color": "#071927",
+  "icons": [
+    {"src": "garage-remote-192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "garage-remote-512.png", "sizes": "512x512", "type": "image/png"}
+  ]
+}
