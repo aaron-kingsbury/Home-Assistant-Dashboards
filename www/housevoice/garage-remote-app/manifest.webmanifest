@@ -2,7 +2,7 @@
   "id": "/local/housevoice/garage-remote-app/",
   "name": "Garage Remote",
   "short_name": "Garage Remote",
-  "start_url": "/local/housevoice/garage-remote-app/index.html?launch=2",
+  "start_url": "/local/housevoice/garage-remote-app/index.html?entry=app&v=3",
   "scope": "/",
   "display": "standalone",
   "theme_color": "#10283d",

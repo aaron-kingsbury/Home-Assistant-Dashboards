@@ -70,6 +70,26 @@ test("production mirror defaults to unvalidated and frontend has no actuation pa
   assert.doesNotMatch(source, /\b(?:callService|callWS|fetch|sendMessagePromise|perform-action)\b/);
 });
 
+test("v3 launcher keeps the Garage Remote identity and uses one plain same-window link", () => {
+  const base = new URL("../../www/housevoice/garage-remote-app/", import.meta.url);
+  const html = readFileSync(new URL("index.html", base), "utf8");
+  const manifest = JSON.parse(readFileSync(new URL("manifest.webmanifest", base), "utf8"));
+  assert.match(html, /<title>Garage Remote<\/title>/);
+  assert.match(html, /name="apple-mobile-web-app-title" content="Garage Remote"/);
+  assert.match(html, /name="apple-mobile-web-app-capable" content="yes"/);
+  assert.match(html, /rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon\.png"/);
+  assert.match(html, /rel="manifest" href="manifest\.webmanifest\?v=3"/);
+  assert.deepEqual(html.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi), [
+    '<a href="/garage-remote/home?kiosk">Open Garage Remote</a>',
+  ]);
+  assert.doesNotMatch(html, /<(?:script|base|iframe|form|button)\b|http-equiv|diagnostic/i);
+  assert.deepEqual(
+    [manifest.id, manifest.name, manifest.short_name, manifest.display, manifest.scope, manifest.start_url],
+    ["/local/housevoice/garage-remote-app/", "Garage Remote", "Garage Remote", "standalone", "/",
+      "/local/housevoice/garage-remote-app/index.html?entry=app&v=3"],
+  );
+});
+
 const moduleUrl = process.env.GARAGE_REMOTE_MODULE_URL;
 const artifacts = process.env.GARAGE_REMOTE_SCREENSHOTS;
 

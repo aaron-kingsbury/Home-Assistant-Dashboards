@@ -7,37 +7,40 @@ the HouseVoice mark links back to Home Assistant.
 
 ## Install on iPhone
 
-Remove the old Garage Remote icon from the iPhone Home Screen. In
-**Safari**, open the [Garage Remote install page](https://housevoice.duckdns.org/local/housevoice/garage-remote-app/index.html?v=2).
+Remove any older **Garage Remote** icon, but keep **Garage Remote Test** until
+production passes on the physical iPhone. In **Safari**, open the
+[Garage Remote v3 install page](https://housevoice.duckdns.org/local/housevoice/garage-remote-app/index.html?v=3).
 Tap **Share → Add to Home Screen**, keep **Open as Web App** enabled if offered,
-then tap **Add**. Open the new **Garage Remote** icon and sign in as a Home
-Assistant administrator if the installed app starts with a separate session.
-The icon opens the dashboard; it does not operate the door.
+then tap **Add**. Launch from the new navy/cyan **Garage Remote** icon, tap
+**Open Garage Remote**, and sign in as a Home Assistant administrator if
+prompted. The link only opens the dashboard; it does not operate the door.
 
-Check that the first launch finishes on **Garage Remote**, not Overview, and
-that neither Safari's address bar nor Home Assistant's sidebar is present.
-Close the web app from the iPhone app switcher and tap the Home Screen icon
-again. Then leave it in the background and reopen it once more. These are physical
-iPhone acceptance checks, not covered by the browser simulation.
+### Physical iPhone acceptance
 
-The install page has its own Apple touch icon and manifest under
-`www/housevoice/garage-remote-app/`. The manifest gives Garage Remote a separate
-app ID and starts at `/local/housevoice/garage-remote-app/index.html?launch=2`.
-That page replaces itself with `/garage-remote/home?kiosk`; it also sends
-standalone launches of the saved install URL there if iOS ignores the manifest
-start URL. A normal visit to the install URL stays on the instructions. The
-same-origin `/` scope covers the installer, dashboard and normal Home Assistant
-login. The dashboard itself handles sign-in and its return URL; it does not
-redirect back to the installer. The versioned install and manifest URLs avoid
-reusing the previous cached launch settings when reinstalling. The Home
-Assistant manifest, icons, and authentication are unchanged. The `/local/`
-assets contain no private data, and the dashboard still requires administrator
-sign-in.
+1. Open the Home Screen app and tap **Open Garage Remote**. If prompted, sign
+   in. Confirm that Garage Remote, not Overview, opens without Safari's
+   address bar or the Home Assistant sidebar.
+2. Close it from the app switcher and launch it again. If iOS restores the
+   dashboard, no tap is needed. If iOS starts at the welcome screen, tap the
+   button and confirm the dashboard opens without another sign-in.
+3. Background the app and reopen it. Confirm it remains usable and signed in.
 
-Add the icon from the install page, not from the dashboard URL: the dashboard
-itself still advertises the standard Home Assistant icon. The full-bleed PNG
-artwork comes directly from `garage-remote.svg`; iOS applies its own corner
-mask. There is no service worker or offline control.
+The separate **Garage Remote Test** app passed the physical iPhone check using
+a plain same-window link to `/garage-remote/home?kiosk`, including sign-in and
+a repeat launch. The previous production launcher used `location.replace()`
+at startup and failed on the phone; the underlying cause was not established.
+v3 uses the same plain link as the test app and has no launch script or
+automatic redirect. Production iPhone acceptance is separate from browser tests.
+
+The launcher and manifest live under `www/housevoice/garage-remote-app/`. v3
+keeps the production app ID, Apple touch icon, `standalone` display mode, and `/`
+scope, which covers the welcome screen, dashboard and normal Home Assistant
+sign-in. The versioned manifest starts at `index.html?entry=app&v=3`. The install
+URL and start URL both show the same welcome screen if iOS launches either
+one instead of restoring the dashboard. Home Assistant handles login, return
+navigation and session persistence; the launcher does not handle credentials.
+Add the icon from the install page, not the dashboard. There is no service
+worker or offline control.
 
 ## Safety and data sources
 
